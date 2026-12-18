@@ -238,7 +238,7 @@ export async function runPipeline<T>(cv: any, input: PipelineInput, o: PipelineO
         const bwA = bag.add(new cv.Mat());
         cv.adaptiveThreshold(gray, bwA, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, odd(Math.max(cw, ch) * 0.02), 12);
         const bwB = bag.add(new cv.Mat());
-        cv.threshold(gray, bwB, 90, 255, cv.THRESH_BINARY);
+        cv.threshold(gray, bwB, 130, 255, cv.THRESH_BINARY);
         const bw = bag.add(new cv.Mat());
         cv.bitwise_and(bwA, bwB, bw);
         bwA.delete(); bwB.delete(); gray.delete();

@@ -16,6 +16,7 @@
     "pree2e": "node scripts/copy-cv.mjs"
   },
   "dependencies": {
+    "pdf-lib": "^1.17.1",
     "preact": "^10.24.0"
   },
   "devDependencies": {

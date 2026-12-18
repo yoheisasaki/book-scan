@@ -38,6 +38,7 @@ export function Home({ nav }: { nav: Nav }) {
                   <strong>{b.title}</strong>
                   <span>{activePages(b).length} ページ</span>
                   <span class="muted">{fmtDate(b.updatedAt)}</span>
+                  <span class={'muted exp' + (b.exportedAt ? ' done' : '')} data-testid="export-state">{b.exportedAt ? `書き出し済み（${fmtDate(b.exportedAt)}）` : 'まだ書き出していません'}</span>
                 </div>
               </button>
             ))}

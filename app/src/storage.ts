@@ -219,7 +219,7 @@ async function persistBook(book: Book, cur: Slot | null) {
 }
 
 /** 読んで → 変えて → 保存、を本ごとに排他で行う */
-function mutate<T>(id: string, fn: (b: Book) => T | Promise<T>): Promise<T> {
+export function mutate<T>(id: string, fn: (b: Book) => T | Promise<T>): Promise<T> {
   return withLock(id, async () => {
     const { book, slot } = await load(id);
     const r = await fn(book);
@@ -227,6 +227,8 @@ function mutate<T>(id: string, fn: (b: Book) => T | Promise<T>): Promise<T> {
     return r;
   });
 }
+
+export const updateBookMeta = (id: string, fn: (b: Book) => void) => mutate(id, (b) => { fn(b); });
 
 const origPath = (id: string, pid: string) => ['books', id, 'orig', pid + '.jpg'];
 const thumbPath = (id: string, pid: string) => ['books', id, 'thumb', pid + '.jpg'];

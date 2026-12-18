@@ -37,6 +37,21 @@ export interface PageProc {
   ms?: Record<string, number>; // 工程ごとの時間（デバッグ表示用）
 }
 
+/** 学習ボードへ送るときの入力（本ごとに覚える） */
+export interface SendInfo {
+  grade: string;
+  term: string;
+  subject: string;
+  kind: string;
+  title: string;
+  lesson: string;
+  startPage: string;
+  qpages: string;
+}
+
+/** 送り済みの記録（出力ページ L/R/S ごと）。v は送った時点の補正の版。版が変わったら送り直しになる */
+export interface SentRec { id: string; at: number; v: number; before?: boolean }
+
 export interface PageRec {
   id: string;
   takenAt: number;
@@ -50,6 +65,8 @@ export interface PageRec {
   trashed: boolean;
   trashedAt?: number;
   proc?: PageProc;
+  sent?: Record<string, SentRec>;
+  sendErr?: Record<string, string>;
   recovered?: boolean; // 台帳に無かった原本を、起動時・本を開く時に見つけて末尾に入れたもの
 }
 
@@ -60,6 +77,8 @@ export interface Book {
   updatedAt: number;
   settings: BookSettings;
   gen: number; // 台帳の世代番号。a/b 2つのファイルのうち新しい方が正
+  exportedAt?: number; // 最後に書き出した日時
+  send?: SendInfo;
   pendingDelete?: string[]; // 「ごみ箱を空にする」で消す予定のページID（中断したら次回続きから）
   pages: PageRec[]; // 並び順。ごみ箱のページも位置を保ったまま入る
 }

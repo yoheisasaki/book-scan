@@ -20,9 +20,19 @@ export function ProcImg({ bookId, file, alt, testid }: { bookId: string; file: s
 /** 整えたページ（見開きは左右に並べて1枚に見せる）。thumb=true なら縮小版 */
 export function ProcPair({ bookId, pr, thumb }: { bookId: string; pr: PageProc; thumb?: boolean }) {
   const outs = physicalOuts(pr);
+  if (thumb) {
+    return (
+      <div class="pair" data-testid="proc-thumb">
+        {outs.map((o) => <ProcImg key={o.file} bookId={bookId} file={procThumbName(o.file)} />)}
+      </div>
+    );
+  }
+  // 2枚を同じ高さ・上揃え・すき間つきで並べる（幅の比＝縦横比）。全体は画面の高さ 52% までに収める
+  const asp = outs.map((o) => o.w / o.h);
+  const sum = asp.reduce((a, b) => a + b, 0);
   return (
-    <div class={thumb ? 'pair' : 'view-pair'} data-testid={thumb ? 'proc-thumb' : 'proc-img'}>
-      {outs.map((o) => <ProcImg key={o.file} bookId={bookId} file={thumb ? procThumbName(o.file) : o.file} />)}
+    <div class="view-pair" data-testid="proc-img" style={{ maxWidth: `calc(52vh * ${sum.toFixed(3)} + ${(outs.length - 1) * 10}px)` }}>
+      {outs.map((o, i) => <div key={o.file} style={{ flex: `${asp[i].toFixed(3)} 1 0`, minWidth: 0 }}><ProcImg bookId={bookId} file={o.file} /></div>)}
     </div>
   );
 }

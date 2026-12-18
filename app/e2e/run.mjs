@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import assert from 'node:assert/strict';
 import { phase2 } from './phase2.mjs';
+import { phase34 } from './phase34.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const appDir = join(here, '..');
@@ -446,6 +447,8 @@ try {
   // ---- 第2段階（整える） ----
   const timing = {};
   await phase2({ browser, base: BASE_, errors, ok, shotsDir: shots, SHOT, timing });
+
+  await phase34({ browser, base: BASE_, errors, ok, shotsDir: shots, SHOT, timing });
 
   assert.deepEqual(errors, [], 'コンソールエラー: ' + errors.join(' | '));
   ok('コンソールエラー 0 件');
