@@ -43,22 +43,32 @@
       T['適応的二値化'] = now() - t;
       t = now();
       const contours = new cv.MatVector(); const hier = keep(new cv.Mat());
-      cv.findContours(bin, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
-      let best = null, bestArea = 0, count = contours.size();
-      for (let i = 0; i < count; i++) {
-        const cnt = contours.get(i);
-        const area = cv.contourArea(cnt);
-        if (area > bestArea) {
-          const ap = new cv.Mat();
-          cv.approxPolyDP(cnt, ap, 0.02 * cv.arcLength(cnt, true), true);
-          if (ap.rows === 4) {
-            if (best) best.delete();
-            best = ap; bestArea = area;
-          } else ap.delete();
+      let best = null, bestArea = 0, count = 0, cnt = null, ap = null;
+      try {
+        cv.findContours(bin, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+        count = contours.size();
+        for (let i = 0; i < count; i++) {
+          cnt = contours.get(i);
+          const area = cv.contourArea(cnt);
+          if (area > bestArea) {
+            ap = new cv.Mat();
+            cv.approxPolyDP(cnt, ap, 0.02 * cv.arcLength(cnt, true), true);
+            if (ap.rows === 4) {
+              if (best) best.delete();
+              best = ap; bestArea = area;
+            } else ap.delete();
+            ap = null;
+          }
+          cnt.delete(); cnt = null;
         }
-        cnt.delete();
+      } catch (e) {
+        if (best) { try { best.delete(); } catch (e2) {} best = null; }
+        throw e;
+      } finally {
+        if (cnt) { try { cnt.delete(); } catch (e) {} }
+        if (ap) { try { ap.delete(); } catch (e) {} }
+        try { contours.delete(); } catch (e) {}
       }
-      contours.delete();
       let quad, found = !!best;
       if (best) {
         const pts = []; for (let i = 0; i < 4; i++) pts.push({ x: best.data32S[i * 2], y: best.data32S[i * 2 + 1] });
@@ -101,5 +111,13 @@
     return x.getImageData(0, 0, w, h);
   }
 
-  g.CVCORE = { loadCV, pipeline, makeSynthetic };
+  // OpenCV の Wasm ヒープのバイト数（取れなければ null）
+  function wasmHeap(cv) {
+    try { const h = cv.HEAP8 || cv.HEAPU8 || cv.HEAP32; if (h && h.buffer) return h.buffer.byteLength; } catch (e) {}
+    try { if (cv.asm && cv.asm.memory) return cv.asm.memory.buffer.byteLength; } catch (e) {}
+    try { const m = new cv.Mat(1, 1, cv.CV_8UC1); try { return m.data.buffer.byteLength; } finally { m.delete(); } } catch (e) {} // Mat のデータは Wasm メモリの一部
+    return null;
+  }
+
+  g.CVCORE = { loadCV, pipeline, makeSynthetic, wasmHeap };
 })(typeof self !== 'undefined' ? self : window);

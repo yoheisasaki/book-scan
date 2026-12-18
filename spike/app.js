@@ -1,6 +1,7 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const withTimeout = (p, ms, what) => new Promise((res, rej) => { const t = setTimeout(() => rej(new Error('時間切れ（' + what + 'が' + ms / 1000 + '秒以内に来ない）')), ms); p.then((v) => { clearTimeout(t); res(v); }, (e) => { clearTimeout(t); rej(e); }); });
 const fmt = (n, d = 0) => (typeof n === 'number' && isFinite(n) ? n.toFixed(d) : String(n));
 const TITLES = { env: '1. 環境', cam: '2. カメラ映像', photo: '3. 静止画', input: '4. 標準カメラ', cv: '5. OpenCV.js', wake: '6. スリープ防止', perm: '7. カメラ許可', storage: '8. 端末内保存', motion: '9. 傾きセンサー', still: '10. 静止検知' };
 const results = {};          // id -> {ok, rows, error}
@@ -63,8 +64,9 @@ async function openCamera() {
   }
   if (!best) throw new Error('どの解像度でもカメラを開けませんでした（' + log.join(' / ') + '）');
   state.stream = best.s;
-  const v = $('preview'); v.srcObject = best.s; await v.play().catch(() => {});
-  await new Promise((r) => { if (v.videoWidth) r(); else v.onloadedmetadata = r; });
+  const v = $('preview'); v.srcObject = best.s;
+  try { await v.play(); } catch (e) { stopStream(); throw new Error('映像の再生に失敗（' + (e.name || '') + ' ' + (e.message || '') + '）'); }
+  try { await withTimeout(new Promise((r) => { if (v.videoWidth) r(); else v.onloadedmetadata = r; }), 10000, '映像情報'); } catch (e) { stopStream(); throw e; }
   return log;
 }
 async function ensureStream() { if (!state.stream || !state.stream.active) await openCamera(); return state.stream.getVideoTracks()[0]; }
@@ -114,17 +116,26 @@ wire('btn-photo', 'photo', async () => {
     if (pc.imageWidth && pc.imageHeight) opts = { imageWidth: pc.imageWidth.max, imageHeight: pc.imageHeight.max };
   } catch (e) { rows.push(['getPhotoCapabilities', '失敗: ' + e.message]); }
   rows.push(['takePhoto 指定', opts ? JSON.stringify(opts) : '指定なし']);
+  let okCount = 0;
   for (let i = 1; i <= 3; i++) {
     setStatus('photo', i + '/3 枚目…');
     const t0 = performance.now();
-    try {
-      const blob = await ic.takePhoto(opts);
-      const ms = performance.now() - t0;
-      const { b, s } = await bmpSize(blob); const w = b.width, h = b.height; b.close();
-      rows.push(['撮影' + i, s + ' / ' + (blob.size / 1048576).toFixed(2) + 'MB / ' + fmt(ms) + 'ms / ' + blob.type]);
-      keepBig(blob, w, h, 'takePhoto');
-    } catch (e) { rows.push(['撮影' + i, 'できなかった：' + (e.message || e.name || e)]); }
+    const tries = opts ? [['最大サイズ指定', opts], ['指定なし', undefined]] : [['指定なし', undefined]];
+    const errs = [];
+    let done = false;
+    for (const [lab, o] of tries) {
+      try {
+        const blob = await ic.takePhoto(o);
+        const ms = performance.now() - t0;
+        const { b, s } = await bmpSize(blob); const w = b.width, h = b.height; b.close();
+        rows.push(['撮影' + i, s + ' / ' + (blob.size / 1048576).toFixed(2) + 'MB / ' + fmt(ms) + 'ms / ' + blob.type + ' / 成功した指定：' + lab + (errs.length ? '（先に失敗：' + errs.join('、') + '）' : '')]);
+        keepBig(blob, w, h, 'takePhoto');
+        okCount++; done = true; break;
+      } catch (e) { errs.push(lab + ' → ' + (e.message || e.name || e)); }
+    }
+    if (!done) rows.push(['撮影' + i, 'できなかった：' + errs.join(' / ')]);
   }
+  if (!okCount) { results.photo = { ok: false, error: '3回とも撮影に失敗（' + rows.filter((r) => /^撮影/.test(r[0])).map((r) => r[1].replace('できなかった：', '')).join(' // ') + '）' }; render('photo'); return; }
   ok('photo', rows);
 });
 
@@ -141,7 +152,7 @@ $('input-file').addEventListener('change', async (ev) => {
 // ---- 5 OpenCV
 function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error(src + ' を読めません')); document.head.appendChild(s); }); }
 const heap = () => (performance.memory ? performance.memory.usedJSHeapSize : null);
-const mb = (n) => (n == null ? '不明' : (n / 1048576).toFixed(0) + 'MB');
+const mb = (n) => (n == null ? '取れない' : (n / 1048576).toFixed(0) + 'MB');
 async function getSourceImage() {
   if (state.bigBlob) {
     const b = await createImageBitmap(state.bigBlob);
@@ -153,9 +164,9 @@ async function getSourceImage() {
   return { img: CVCORE.makeSynthetic(4032, 3024), label: '合成画像 4032x3024（3/4で撮った写真が無かったため）' };
 }
 function stageRows(prefix, r) { return Object.entries(r.times).map(([k, v]) => [prefix + k + '(ms)', fmt(v)]).concat([[prefix + '四角形検出', r.found ? 'できた' : '見つからず全面で代用'], [prefix + '輪郭数/出力', r.contours + ' / ' + r.out]]); }
-function repeatRows(prefix, arr, heaps) {
+function repeatRows(prefix, arr, heaps, wasms) {
   const first = arr[0], last = arr[arr.length - 1], mx = Math.max(...arr);
-  return [[prefix + '10回の合計時間(ms)', arr.map((v) => fmt(v)).join(', ')], [prefix + '最初→最後', fmt(first) + ' → ' + fmt(last) + 'ms（' + fmt(last / first, 2) + '倍、最大' + fmt(mx) + 'ms）'], [prefix + 'JSメモリ 最初→最後', mb(heaps[0]) + ' → ' + mb(heaps[heaps.length - 1])]];
+  return [[prefix + '10回の合計時間(ms)', arr.map((v) => fmt(v)).join(', ')], [prefix + '最初→最後', fmt(first) + ' → ' + fmt(last) + 'ms（' + fmt(last / first, 2) + '倍、最大' + fmt(mx) + 'ms）'], [prefix + 'JSメモリ 最初→最後', heaps[0] == null ? '取れない（この端末では JS メモリ量を測れない）' : mb(heaps[0]) + ' → ' + mb(heaps[heaps.length - 1])], [prefix + 'OpenCV Wasmヒープ 実行前→最後', wasms[0] == null ? '取れない' : mb(wasms[0]) + ' → ' + mb(wasms[wasms.length - 1])]];
 }
 wire('btn-cv', 'cv', async () => {
   const rows = []; const flush = () => ok('cv', rows);
@@ -173,25 +184,28 @@ wire('btn-cv', 'cv', async () => {
   await sleep(30);
   let r = CVCORE.pipeline(cv, img);
   rows.push(...stageRows('メイン ', r)); flush();
-  const arrM = [], hM = [];
-  for (let i = 0; i < 10; i++) { setStatus('cv', 'メイン 繰り返し ' + (i + 1) + '/10'); await sleep(30); arrM.push(CVCORE.pipeline(cv, img).times['合計']); hM.push(heap()); }
-  rows.push(...repeatRows('メイン ', arrM, hM)); flush();
+  const arrM = [], hM = [], wM = [CVCORE.wasmHeap(cv)];
+  for (let i = 0; i < 10; i++) { setStatus('cv', 'メイン 繰り返し ' + (i + 1) + '/10'); await sleep(30); arrM.push(CVCORE.pipeline(cv, img).times['合計']); hM.push(heap()); wM.push(CVCORE.wasmHeap(cv)); }
+  rows.push(...repeatRows('メイン ', arrM, hM, wM)); flush();
   // Worker
   setStatus('cv', 'Worker：読み込み中…');
   const wk = new Worker('worker.js');
   const call = (msg, tr) => new Promise((res, rej) => { wk.onmessage = (e) => (e.data.type === 'error' ? rej(new Error('Worker: ' + e.data.error)) : res(e.data)); wk.onerror = (e) => rej(new Error('Worker エラー: ' + (e.message || '読み込み失敗'))); wk.postMessage(msg, tr || []); });
+  const callT = (msg, tr, what) => withTimeout(call(msg, tr), 60000, 'Worker の応答（' + what + '）');
   try {
     const t1 = performance.now();
-    const ini = await call({ type: 'init' });
+    const ini = await callT({ type: 'init' }, null, '読み込み');
     rows.push(['Worker 読み込み(ms)', fmt(performance.now() - t1) + '（OpenCV初期化 ' + fmt(ini.ms) + '）']);
-    const copy = img.data.buffer.slice(0);
-    await call({ type: 'setimage', buf: copy, width: img.width, height: img.height }, [copy]);
+    const nbytes = img.data.buffer.byteLength;
+    const tx0 = performance.now();
+    await callT({ type: 'setimage', buf: img.data.buffer, width: img.width, height: img.height }, [img.data.buffer], '画像の受け渡し');
+    rows.push(['Worker への転送＋復元(ms)（処理時間とは別。' + mb(nbytes) + '）', fmt(performance.now() - tx0, 1)]);
     setStatus('cv', 'Worker：1回目…');
-    let wr = await call({ type: 'run' });
+    let wr = await callT({ type: 'run' }, null, '1回目');
     rows.push(...stageRows('Worker ', wr.r)); flush();
-    const arrW = [], hW = [];
-    for (let i = 0; i < 10; i++) { setStatus('cv', 'Worker 繰り返し ' + (i + 1) + '/10'); const o = await call({ type: 'run' }); arrW.push(o.r.times['合計']); hW.push(o.heap); }
-    rows.push(...repeatRows('Worker ', arrW, hW));
+    const arrW = [], hW = [], wW = [ini.wasm];
+    for (let i = 0; i < 10; i++) { setStatus('cv', 'Worker 繰り返し ' + (i + 1) + '/10'); const o = await callT({ type: 'run' }, null, '繰り返し'); arrW.push(o.r.times['合計']); hW.push(o.heap); wW.push(o.wasm); }
+    rows.push(...repeatRows('Worker ', arrW, hW, wW));
   } catch (e) { rows.push(['Worker', 'できなかった：' + e.message]); }
   finally { wk.terminate(); }
   flush();
@@ -222,59 +236,114 @@ for (const [id, v] of [['btn-dlg-yes', true], ['btn-dlg-no', false]]) $(id).addE
 });
 
 // ---- 8 storage
+const TMP = 'spike-test';
+const MAXN = 200, FILE_MB = 3;
+async function leftover() { // 残っている試験ファイルの数（OPFS, IndexedDB）
+  const r = { opfs: 0, idb: 0, idbKnown: true };
+  try {
+    const root = await navigator.storage.getDirectory();
+    let d = null; try { d = await root.getDirectoryHandle(TMP); } catch (e) { if (e.name !== 'NotFoundError') throw e; }
+    if (d) { r.opfs = 1; for await (const k of d.keys()) r.opfs++; r.opfs--; if (r.opfs < 0) r.opfs = 0; r.dirExists = true; }
+  } catch (e) { r.opfs = 0; }
+  try {
+    if (indexedDB.databases) {
+      const dbs = await indexedDB.databases();
+      if (dbs.some((x) => x.name === TMP)) {
+        r.idb = await new Promise((res) => { const q = indexedDB.open(TMP); q.onsuccess = () => { const db = q.result; try { if (!db.objectStoreNames.contains('b')) { db.close(); return res(0); } const c = db.transaction('b').objectStore('b').count(); c.onsuccess = () => { db.close(); res(c.result); }; c.onerror = () => { db.close(); res(0); }; } catch (e) { db.close(); res(0); } }; q.onerror = () => res(0); q.onblocked = () => res(0); });
+        r.idbExists = true;
+      }
+    } else r.idbKnown = false;
+  } catch (e) { r.idbKnown = false; }
+  return r;
+}
+async function removeAll(dbHandle) { // OPFS と IndexedDB の両方を必ず消す。戻り値は消し残しの説明（空なら全部消えた）
+  const errs = [];
+  try { const root = await navigator.storage.getDirectory(); await root.removeEntry(TMP, { recursive: true }); } catch (e) { if (e.name !== 'NotFoundError') errs.push('OPFS 削除失敗: ' + (e.message || e.name)); }
+  try { if (dbHandle) dbHandle.close(); } catch (e) {}
+  try {
+    await withTimeout(new Promise((res, rej) => { const q = indexedDB.deleteDatabase(TMP); q.onsuccess = res; q.onerror = () => rej(q.error || new Error('削除エラー')); q.onblocked = () => {}; }), 8000, 'IndexedDB 削除');
+  } catch (e) { errs.push('IndexedDB 削除失敗: ' + (e.message || e.name)); }
+  const left = await leftover();
+  const parts = [];
+  if (left.dirExists) parts.push('OPFS フォルダが残っている（ファイル ' + left.opfs + ' 個）');
+  if (left.idbExists) parts.push('IndexedDB が残っている（' + left.idb + ' 個）');
+  return { errs, left, text: errs.concat(parts).join(' / ') };
+}
+// 起動時：前回の試験の残りを消す
+window.__boot = (async () => {
+  const box = $('storage-boot');
+  try {
+    if (!navigator.storage || !navigator.storage.getDirectory) return { n: 0 };
+    const l = await leftover();
+    if (!l.dirExists && !l.idbExists) return { n: 0 };
+    const n = l.opfs + l.idb;
+    const r = await removeAll(null);
+    const msg = r.text ? '前回の残り ' + n + ' 個を消そうとしましたが、消し残しがあります：' + r.text : '前回の残り ' + n + ' 個を消しました';
+    box.textContent = msg; return { n, msg, clean: !r.text };
+  } catch (e) { box.textContent = '前回の残りの確認に失敗：' + (e.message || e.name); return { n: -1, error: String(e.message || e) }; }
+})();
+
 $('btn-storage-stop').addEventListener('click', () => { state.abort = true; });
 wire('btn-storage', 'storage', async () => {
   state.abort = false;
+  await window.__boot;
   const rows = [];
   if (!navigator.storage) { results.storage = { ok: false, error: 'navigator.storage がありません' }; render('storage'); return; }
+  const getRemain = async () => { try { const e = await navigator.storage.estimate(); return e && e.quota != null ? Math.max(0, e.quota - (e.usage || 0)) : null; } catch (e) { return null; } };
   const est0 = navigator.storage.estimate ? await navigator.storage.estimate() : null;
   rows.push(['estimate 前', est0 ? 'usage ' + mb(est0.usage) + ' / quota ' + mb(est0.quota) : '未対応']);
   let persisted = '未対応';
   if (navigator.storage.persist) { try { persisted = (await navigator.storage.persist()) ? '許可された' : '許可されず'; } catch (e) { persisted = '失敗: ' + e.message; } }
   rows.push(['persist()', persisted]);
-  // 約3MBのダミー（ランダム）
-  const base = new Uint8Array(3 * 1024 * 1024); const chunk = new Uint8Array(65536);
+  const fileBytes = FILE_MB * 1024 * 1024 + 2;
+  const capByRemain = (remain) => (remain == null ? 20 : Math.floor(remain / 2 / fileBytes));
+  let N = Math.min(MAXN, capByRemain(est0 ? Math.max(0, est0.quota - (est0.usage || 0)) : null));
+  if (N < 1) { results.storage = { ok: false, error: '端末の残り枠が少なすぎるので測りませんでした（残り ' + mb(est0 && est0.quota - est0.usage) + '）' }; render('storage'); return; }
+  const limited = N < MAXN;
+  const base = new Uint8Array(FILE_MB * 1024 * 1024); const chunk = new Uint8Array(65536);
   crypto.getRandomValues(chunk); for (let o = 0; o < base.length; o += chunk.length) base.set(chunk.subarray(0, Math.min(chunk.length, base.length - o)), o);
-  const N = 200; let okN = 0, failMsg = '', backend = 'OPFS';
-  let dir = null;
-  const tmpName = 'spike-test';
+  let okN = 0, failMsg = '', backend = 'OPFS', dir = null, db = null;
+  let t0 = performance.now(), sec = 0, est1 = null, cleanup = null;
   try {
-    const root = await navigator.storage.getDirectory();
-    dir = await root.getDirectoryHandle(tmpName, { create: true });
-    const fh = await dir.getFileHandle('probe', { create: true });
-    if (!fh.createWritable) throw new Error('createWritable 未対応');
-    const w = await fh.createWritable(); await w.write(new Blob([base.subarray(0, 10)])); await w.close();
-  } catch (e) { rows.push(['OPFS', '使えない（' + (e.message || e.name) + '）→ IndexedDB で測定']); backend = 'IndexedDB'; dir = null; }
-  let db = null;
-  if (backend === 'IndexedDB') {
-    db = await new Promise((res, rej) => { const q = indexedDB.open('spike-test', 1); q.onupgradeneeded = () => q.result.createObjectStore('b'); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
-  }
-  const t0 = performance.now();
-  try {
+    try {
+      const root = await navigator.storage.getDirectory();
+      dir = await root.getDirectoryHandle(TMP, { create: true });
+      const fh = await dir.getFileHandle('probe', { create: true });
+      if (!fh.createWritable) throw new Error('createWritable 未対応');
+      const w = await fh.createWritable(); await w.write(new Blob([base.subarray(0, 10)])); await w.close();
+    } catch (e) { rows.push(['OPFS', '使えない（' + (e.message || e.name) + '）→ IndexedDB で測定']); backend = 'IndexedDB'; dir = null; }
+    if (backend === 'IndexedDB') {
+      db = await new Promise((res, rej) => { const q = indexedDB.open(TMP, 1); q.onupgradeneeded = () => q.result.createObjectStore('b'); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error || new Error('IndexedDB を開けません')); });
+    }
+    t0 = performance.now();
     for (let i = 0; i < N; i++) {
       if (state.abort) { failMsg = '途中で止めた'; break; }
+      if (i === 10 && N > 10) { // まず10個書いて、残り枠を見直す
+        const rem = await getRemain();
+        if (rem != null) { const n2 = Math.min(N, 10 + Math.floor(rem / 2 / fileBytes)); if (n2 < N) { N = Math.max(10, n2); } }
+      }
       const blob = new Blob([new Uint8Array([i & 255, i >> 8]), base], { type: 'image/jpeg' });
       if (backend === 'OPFS') {
         const f = await dir.getFileHandle('p' + i, { create: true }); const w = await f.createWritable(); await w.write(blob); await w.close();
       } else {
-        await new Promise((res, rej) => { const tx = db.transaction('b', 'readwrite'); tx.objectStore('b').put(blob, 'p' + i); tx.oncomplete = res; tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error || new Error('中断')); });
+        await new Promise((res, rej) => { const tx = db.transaction('b', 'readwrite'); tx.objectStore('b').put(blob, 'p' + i); tx.oncomplete = res; tx.onerror = () => rej(tx.error || new Error('書き込みエラー')); tx.onabort = () => rej(tx.error || new Error('中断')); });
       }
       okN++;
       if (i % 5 === 0) setStatus('storage', backend + ' 書き込み ' + (i + 1) + '/' + N);
     }
-  } catch (e) { failMsg = (e.name || '') + ' ' + (e.message || ''); }
-  const sec = (performance.now() - t0) / 1000;
-  let est1 = null; try { est1 = await navigator.storage.estimate(); } catch (e) {}
+    sec = (performance.now() - t0) / 1000;
+    try { est1 = await navigator.storage.estimate(); } catch (e) {}
+  } catch (e) { failMsg = (e.name || '') + ' ' + (e.message || ''); sec = (performance.now() - t0) / 1000; }
+  finally {
+    setStatus('storage', '後片付け中…');
+    cleanup = await removeAll(db);
+  }
   rows.push(['保存先', backend]);
+  if (limited || N < MAXN) rows.push(['件数の制限', '残り枠が少ないので ' + N + ' 個で測りました（上限 ' + MAXN + ' 個、残り枠の半分まで）']);
   rows.push(['成功数', okN + '/' + N + (failMsg ? '（' + failMsg + '）' : '')]);
   rows.push(['所要(秒)', fmt(sec, 1)]);
   rows.push(['estimate 後', est1 ? 'usage ' + mb(est1.usage) + ' / quota ' + mb(est1.quota) : '未対応']);
-  setStatus('storage', '後片付け中…');
-  try {
-    if (backend === 'OPFS') { const root = await navigator.storage.getDirectory(); await root.removeEntry(tmpName, { recursive: true }); }
-    else { db.close(); await new Promise((res, rej) => { const q = indexedDB.deleteDatabase('spike-test'); q.onsuccess = res; q.onerror = () => rej(q.error); q.onblocked = res; }); }
-    rows.push(['後片付け', '全部消した']);
-  } catch (e) { rows.push(['後片付け', '失敗: ' + e.message]); }
+  rows.push(['後片付け', cleanup.text ? '消し残しあり：' + cleanup.text : (cleanup.left.idbKnown === false ? '消した（IndexedDB の残りは確認できない端末）' : '全部消した（OPFS・IndexedDB とも 0 個を確認）')]);
   ok('storage', rows);
 });
 
@@ -304,9 +373,21 @@ async function stillRun(ms) {
   if (!v.videoWidth) await sleep(300);
   const W = 320, H = Math.max(1, Math.round(W * v.videoHeight / v.videoWidth));
   const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d', { willReadFrequently: true });
-  let prev = null, n = 0, mn = Infinity, mx = -Infinity, sum = 0;
+  const hasRVFC = typeof v.requestVideoFrameCallback === 'function';
+  let lastT = -1;
+  // 新しい映像フレームが来たら true（来なければ 500ms で false）
+  const nextFrame = () => new Promise((res) => {
+    if (hasRVFC) {
+      let done = false; const id = v.requestVideoFrameCallback(() => { done = true; res(true); });
+      setTimeout(() => { if (!done) { try { v.cancelVideoFrameCallback(id); } catch (e) {} res(false); } }, 500);
+    } else requestAnimationFrame(() => { const t = v.currentTime; if (t !== lastT) { lastT = t; res(true); } else res(false); });
+  });
+  let prev = null, n = 0, frames = 0, mn = Infinity, mx = -Infinity, sum = 0;
   const t0 = performance.now();
   while (performance.now() - t0 < ms) {
+    if (state.liveStillStop) break;
+    if (!(await nextFrame())) continue;
+    frames++;
     x.drawImage(v, 0, 0, W, H);
     const d = x.getImageData(0, 0, W, H).data;
     if (prev) {
@@ -315,15 +396,13 @@ async function stillRun(ms) {
       $('diff-now').textContent = m.toFixed(2);
     }
     prev = new Uint8ClampedArray(d);
-    await new Promise((r) => requestAnimationFrame(r));
-    if (state.liveStillStop) break;
   }
-  return { n, sec: (performance.now() - t0) / 1000, mn, mx, avg: n ? sum / n : NaN, size: W + 'x' + H };
+  return { n, frames, method: hasRVFC ? 'requestVideoFrameCallback' : 'currentTime の変化', sec: (performance.now() - t0) / 1000, mn, mx, avg: n ? sum / n : NaN, size: W + 'x' + H };
 }
 wire('btn-still', 'still', async () => {
   const r = await stillRun(5000);
   if (!r.n) throw new Error('差分を1回も計算できませんでした');
-  ok('still', [['縮小サイズ', r.size], ['回数', r.n], ['1秒あたり', fmt(r.n / r.sec, 1) + '回'], ['差分 最小', fmt(r.mn, 3)], ['差分 最大', fmt(r.mx, 3)], ['差分 平均', fmt(r.avg, 3)]]);
+  ok('still', [['縮小サイズ', r.size], ['新規フレーム検出方法', r.method], ['比較した回数', r.n], ['1秒あたりの新規フレーム数', fmt(r.frames / r.sec, 1) + ' 枚/秒'], ['差分 最小', fmt(r.mn, 3)], ['差分 最大', fmt(r.mx, 3)], ['差分 平均', fmt(r.avg, 3)]]);
 });
 $('btn-still-live').addEventListener('click', async () => {
   const b = $('btn-still-live');
