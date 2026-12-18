@@ -2,7 +2,7 @@
 export type GrayImage = Uint8Array | Uint8ClampedArray | Float32Array;
 
 export interface QualityMark {
-  kind: 'blur' | 'dup' | 'unknown';
+  kind: 'blur' | 'dup' | 'unknown' | 'broken';
   reason: string;
 }
 

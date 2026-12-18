@@ -43,6 +43,7 @@ const MIN_THR: Record<Sensitivity, number> = { dull: 1.5, normal: 1.2, sharp: 1.
 const ROT_THR: Record<Sensitivity, number> = { dull: 8, normal: 5, sharp: 3.5 };
 const WINDOW = 150;
 const MAX_THR = 8; // しきい値の上限。これ以上の差分は「動き」とみなし、ノイズ床の推定にも入れない
+const BIG_MAX = 8; // 「めくった」と見なす差の上限。床が上がってもめくりを見逃さない
 const ANCHOR_MAX = 3; // 静止し始めた時のコマとの差がこれを超えたら、ゆっくり動き続けていると見て数え直す
 
 export function percentile(values: number[], p: number): number {
@@ -105,7 +106,7 @@ export class AutoShutter {
     }
     const floor = this.diffs.length >= 10 ? percentile(this.diffs, 0.2) : 1.5;
     const threshold = Math.min(MAX_THR, Math.max(MIN_THR[p.sensitivity], floor * K[p.sensitivity] + 0.6));
-    const bigThreshold = Math.max(threshold * 2.5, 5);
+    const bigThreshold = Math.min(BIG_MAX, Math.max(threshold * 2.5, 5));
 
     const rotOk = !p.handheld || inp.rot < ROT_THR[p.sensitivity];
     const still = inp.diff < threshold && rotOk;
@@ -128,14 +129,17 @@ export class AutoShutter {
     if (!this.armed && this.bigCount >= 2) this.armed = true;
 
     const different = inp.novelty === null || inp.novelty >= p.noveltyThreshold;
+    // 再装着されていなくても、直前の1枚と明らかに違う紙で静止したなら撮る（めくりを見逃した時の保険）
+    const changed = inp.novelty !== null && inp.novelty >= p.noveltyThreshold;
+    const ready = this.armed || changed;
     let shoot = false;
-    if (canShoot && this.armed && stillMs >= p.waitMs && different && inp.t - this.lastShotT >= p.minGapMs) {
+    if (canShoot && ready && stillMs >= p.waitMs && different && inp.t - this.lastShotT >= p.minGapMs) {
       shoot = true;
       this.notifyShot(inp.t);
     }
 
     let phase: Phase;
-    if (!this.armed) phase = 'flip';
+    if (!ready) phase = 'flip';
     else if (still && stillMs >= p.waitMs && !different) phase = 'flip'; // 止まっているが同じページ
     else phase = still ? 'steady' : 'hold';
     return { phase, shoot, threshold, bigThreshold, floor, stillMs, armed: this.armed };

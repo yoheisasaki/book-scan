@@ -8,9 +8,10 @@ function run(s: AutoShutter, t0: number, ms: number, diff: (i: number) => number
   const shots: number[] = [];
   let t = t0;
   let last;
+  let novelty = opts.novelty === undefined ? 100 : opts.novelty;
   for (let i = 0; t < t0 + ms; i++, t += DT) {
-    last = s.update({ t, diff: diff(i), rot: opts.rot ?? 0, novelty: opts.novelty === undefined ? 100 : opts.novelty, frame: opts.frame?.(i) ?? null }, opts.canShoot ?? true);
-    if (last.shoot) shots.push(t);
+    last = s.update({ t, diff: diff(i), rot: opts.rot ?? 0, novelty, frame: opts.frame?.(i) ?? null }, opts.canShoot ?? true);
+    if (last.shoot) { shots.push(t); novelty = 0; } // 撮ったあとは、その1枚が比較の相手になるので差は 0
   }
   return { shots, t, last: last! };
 }
@@ -125,7 +126,7 @@ describe('自動撮影の状態機械', () => {
     const s = new AutoShutter({ handheld: false });
     run(s, 0, 300, moving, { novelty: 40 });
     s.notifyShot(300);
-    const a = run(s, 340, 3000, still, { novelty: 40 });
+    const a = run(s, 340, 3000, still, { novelty: 0 }); // 撮った1枚と同じ紙なので差は 0
     expect(a.shots.length).toBe(0);
     run(s, a.t, 400, moving, { novelty: 40 });
     const b = run(s, a.t + 400, 1500, still, { novelty: 40 });
@@ -182,5 +183,33 @@ describe('自動撮影の状態機械', () => {
     const s = new AutoShutter({ handheld: false });
     const r = run(s, 0, 8000, () => 7.5, { novelty: 0 });
     expect(r.last.threshold).toBeLessThanOrEqual(8);
+  });
+
+  it('再装着の「めくり」の大きさには上限（8）がある', () => {
+    const s = new AutoShutter({ handheld: false });
+    const r = run(s, 0, 8000, () => 7.5, { novelty: 0 }); // 床が上がって threshold が上限に張り付く
+    expect(r.last.bigThreshold).toBeLessThanOrEqual(8);
+    // 差分 8 のめくりでも再装着される
+    s.notifyShot(8000);
+    const f = run(s, 8040, 200, () => 8.5, { novelty: 40, canShoot: false });
+    expect(f.last.armed).toBe(true);
+  });
+
+  it('めくりを見逃して再装着されていなくても、直前の1枚と違う紙で静止すれば撮る', () => {
+    const s = new AutoShutter({ handheld: false });
+    const a = run(s, 0, 1500, still, { novelty: null });
+    expect(a.shots.length).toBe(1);
+    expect(s['armed']).toBe(false);
+    const b = run(s, a.t, 1500, still, { novelty: 30 }); // めくりは検出されていない
+    expect(b.shots.length).toBe(1);
+  });
+
+  it('再装着されていない時、直前の1枚との差が小さければ（手ぶれ）撮らない', () => {
+    const s = new AutoShutter({ handheld: false });
+    const a = run(s, 0, 1500, still, { novelty: null });
+    expect(a.shots.length).toBe(1);
+    const b = run(s, a.t, 6000, still, { novelty: 2 });
+    expect(b.shots.length).toBe(0);
+    expect(b.last.phase).toBe('flip');
   });
 });

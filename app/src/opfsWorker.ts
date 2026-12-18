@@ -1,8 +1,10 @@
 // OPFS への書き込み専用ワーカー（createWritable が無い Safari 用。createSyncAccessHandle を使う）
-interface Msg { id: number; path: string[]; data: Blob }
+interface Msg { id: number; path: string[]; data: Blob; fault?: 'hang' | 'crash' }
 
 self.onmessage = async (e: MessageEvent<Msg>) => {
-  const { id, path, data } = e.data;
+  const { id, path, data, fault } = e.data;
+  if (fault === 'hang') return; // テスト用：返事をしない
+  if (fault === 'crash') { setTimeout(() => { throw new Error('fake-worker-crash'); }); return; } // テスト用：ワーカーを落とす
   try {
     let dir = await navigator.storage.getDirectory();
     for (const p of path.slice(0, -1)) dir = await dir.getDirectoryHandle(p, { create: true });

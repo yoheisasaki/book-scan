@@ -4,6 +4,7 @@ import type { Book, BookSettings, PageRec } from './types';
 import type { QualityMark } from './core/quality';
 import { nextSlot, pickNewest, slotFile, type Slot } from './core/ledger';
 import { makeThumb } from './imgutil';
+import { isFake } from './camera';
 
 export function unsupportedReason(): string | null {
   if (!('storage' in navigator) || typeof navigator.storage.getDirectory !== 'function') {
@@ -25,19 +26,37 @@ async function dirAt(path: string[], create: boolean): Promise<FileSystemDirecto
 }
 
 // ---- ファイル書き込み（createWritable が無ければワーカー経由） ----
+const WRITE_TIMEOUT_MS = 30000; // 原本は最大 約10MB。これで終わらなければ固まっているとみなす
+type Fault = 'fail' | 'hang' | 'crash' | 'ledger';
+/** テスト用（偽カメラのときだけ）：書き込みをわざと失敗させる */
+const testFault = (): Fault | null => (isFake() ? ((window as unknown as { __writeFault?: Fault }).__writeFault ?? null) : null);
+const writeTimeout = () => (isFake() ? Number((window as unknown as { __writeTimeoutMs?: number }).__writeTimeoutMs) || WRITE_TIMEOUT_MS : WRITE_TIMEOUT_MS);
+
 let worker: Worker | null = null;
 let seq = 0;
 const pending = new Map<number, { ok: () => void; ng: (e: Error) => void }>();
+/** ワーカーが落ちた・応答しない：待っている書き込みを全部失敗にし、次回は作り直す */
+function resetWorker(reason: string) {
+  const w = worker;
+  worker = null;
+  try { w?.terminate(); } catch { /* 済み */ }
+  const ps = [...pending.values()];
+  pending.clear();
+  for (const p of ps) p.ng(new Error(reason));
+}
 function getWorker() {
   if (!worker) {
-    worker = new Worker(new URL('./opfsWorker.ts', import.meta.url), { type: 'module' });
-    worker.onmessage = (e: MessageEvent<{ id: number; ok: boolean; error?: string }>) => {
+    const w = new Worker(new URL('./opfsWorker.ts', import.meta.url), { type: 'module' });
+    w.onmessage = (e: MessageEvent<{ id: number; ok: boolean; error?: string }>) => {
       const p = pending.get(e.data.id);
       if (!p) return;
       pending.delete(e.data.id);
       if (e.data.ok) p.ok();
       else p.ng(new Error(e.data.error));
     };
+    w.onerror = (e) => { if (worker === w) resetWorker('保存用の処理が止まりました' + (e.message ? '（' + e.message + '）' : '')); };
+    w.onmessageerror = () => { if (worker === w) resetWorker('保存用の処理から読めない返事が来ました'); };
+    worker = w;
   }
   return worker;
 }
@@ -47,6 +66,10 @@ export const writerMode = (): 'writable' | 'worker' => {
 };
 
 async function writeFile(path: string[], data: Blob): Promise<void> {
+  const fault = testFault();
+  const name = path[path.length - 1];
+  const faultHere = fault === 'ledger' ? name.startsWith('book.') : fault !== null && name.endsWith('.jpg') && path.includes('orig');
+  if (faultHere && (fault === 'fail' || fault === 'ledger' || writerMode() === 'writable')) throw new Error('テスト用の保存失敗');
   if (writerMode() === 'writable') {
     const d = await dirAt(path.slice(0, -1), true);
     const fh = await d.getFileHandle(path[path.length - 1], { create: true });
@@ -60,8 +83,18 @@ async function writeFile(path: string[], data: Blob): Promise<void> {
   }
   await new Promise<void>((ok, ng) => {
     const id = ++seq;
-    pending.set(id, { ok, ng });
-    getWorker().postMessage({ id, path, data });
+    const timer = setTimeout(() => {
+      if (pending.has(id)) resetWorker('保存に時間がかかりすぎました');
+    }, writeTimeout());
+    pending.set(id, { ok: () => { clearTimeout(timer); ok(); }, ng: (e) => { clearTimeout(timer); ng(e); } });
+    try {
+      getWorker().postMessage({ id, path, data, fault: faultHere ? fault : undefined });
+    } catch (e) {
+      pending.delete(id);
+      clearTimeout(timer);
+      resetWorker('保存用の処理に渡せません');
+      ng(e as Error);
+    }
   });
 }
 
@@ -118,8 +151,64 @@ function withLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
 
 async function load(id: string): Promise<{ book: Book; slot: Slot }> {
   const r = pickNewest(await ledgerText(id, 'a'), await ledgerText(id, 'b'));
-  if (!r) throw new Error('本のデータを読めません: ' + id);
-  return r;
+  if (r) return r;
+  return rebuildLedger(id);
+}
+
+/** 台帳が両方読めない：orig/ に残っている原本から台帳を作り直し、全ページを「回収」扱いで登録する */
+async function rebuildLedger(id: string): Promise<{ book: Book; slot: Slot }> {
+  const pages = await recoverPages(id, new Set(), { kind: 'single', binding: 'right' });
+  if (!pages.length) throw new Error('本のデータを読めません: ' + id);
+  const first = Math.min(...pages.map((p) => p.takenAt));
+  const book: Book = {
+    id, title: '回収した本', createdAt: first, updatedAt: Date.now(),
+    settings: { method: 'handheld', layout: 'single', binding: 'right' }, gen: 0, pages,
+  };
+  await persistBook(book, null);
+  return { book, slot: 'a' };
+}
+
+/** JPEG として最後まで読めるか（終端マーカーがあり、寸法が取れる） */
+async function inspectImage(file: File): Promise<{ ok: boolean; width: number; height: number }> {
+  let ok = true;
+  try {
+    const tail = new Uint8Array(await file.slice(Math.max(0, file.size - 2)).arrayBuffer());
+    if (!(tail.length === 2 && tail[0] === 0xff && tail[1] === 0xd9)) ok = false;
+  } catch { ok = false; }
+  try {
+    const bmp = await createImageBitmap(file);
+    const r = { ok, width: bmp.width, height: bmp.height };
+    bmp.close();
+    return r;
+  } catch {
+    return { ok: false, width: 0, height: 0 };
+  }
+}
+
+/** orig/ にあって known に無い原本を、古い順に PageRec にして返す（消さない・書き換えない） */
+async function recoverPages(id: string, known: Set<string>, lay: { kind: PageRec['layout']; binding: PageRec['binding'] }): Promise<PageRec[]> {
+  const orphans: { pid: string; file: File }[] = [];
+  for (const pid of await origIds(id)) {
+    if (known.has(pid)) continue;
+    try {
+      const file = await readFile(origPath(id, pid));
+      if (file.size > 0) orphans.push({ pid, file });
+    } catch { /* 読めないものは触らない */ }
+  }
+  orphans.sort((x, y) => x.file.lastModified - y.file.lastModified);
+  const out: PageRec[] = [];
+  for (const { pid, file } of orphans) {
+    const im = await inspectImage(file);
+    out.push({
+      id: pid, takenAt: file.lastModified || Date.now(), width: im.width, height: im.height, bytes: file.size,
+      layout: lay.kind, binding: lay.binding,
+      mark: im.ok
+        ? { kind: 'unknown', reason: '撮影が途中で止まったため、あとから回収した原本です' }
+        : { kind: 'broken', reason: '回収した原本ですが、こわれているかもしれません（書きかけで止まった可能性）。原本は消していません' },
+      sharp: null, trashed: false, recovered: true,
+    });
+  }
+  return out;
 }
 
 /** 反対側のファイルに、世代を1つ進めて書く。途中で止まっても、いま読めている方は無傷 */
@@ -162,41 +251,24 @@ async function settleLocked(id: string): Promise<Book> {
   let changed = false;
   const pd = b.pendingDelete ?? [];
   if (pd.length) {
+    const keep: string[] = [];
     for (const pid of pd) {
       if (b.pages.some((p) => p.id === pid)) continue;
-      await removeFile(origPath(id, pid));
-      await removeFile(thumbPath(id, pid));
+      try {
+        await removeFile(origPath(id, pid));
+        await removeFile(thumbPath(id, pid));
+      } catch {
+        keep.push(pid); // 消せなかった分は次回また試す
+      }
     }
-    b.pendingDelete = [];
-    changed = true;
+    if (keep.length !== pd.length || keep.some((k, i) => k !== pd[i])) {
+      b.pendingDelete = keep;
+      changed = true;
+    }
   }
-  const known = new Set(b.pages.map((p) => p.id));
-  const orphans: { pid: string; file: File }[] = [];
-  for (const pid of await origIds(id)) {
-    if (known.has(pid)) continue;
-    try {
-      const file = await readFile(origPath(id, pid));
-      if (file.size > 0) orphans.push({ pid, file });
-    } catch { /* 読めないものは触らない */ }
-  }
-  orphans.sort((x, y) => x.file.lastModified - y.file.lastModified);
-  for (const { pid, file } of orphans) {
-    let width = 0;
-    let height = 0;
-    try {
-      const bmp = await createImageBitmap(file);
-      width = bmp.width;
-      height = bmp.height;
-      bmp.close();
-    } catch { /* 寸法が分からなくても原本は残す */ }
-    b.pages.push({
-      id: pid, takenAt: file.lastModified || Date.now(), width, height, bytes: file.size,
-      layout: b.settings.layout, binding: b.settings.binding,
-      mark: { kind: 'unknown', reason: '撮影が途中で止まったため、あとから回収した原本です' },
-      sharp: null, trashed: false, recovered: true,
-    });
-    changed = true;
-  }
+  const known = new Set([...b.pages.map((p) => p.id), ...(b.pendingDelete ?? [])]);
+  const rec = await recoverPages(id, known, { kind: b.settings.layout, binding: b.settings.binding });
+  if (rec.length) { b.pages.push(...rec); changed = true; }
   if (changed) await persistBook(b, slot);
   return b;
 }
@@ -255,14 +327,29 @@ export interface NewPage {
 export const UNKNOWN_MARK: QualityMark = { kind: 'unknown', reason: 'ぼけ・重複を判定できていません' };
 
 /** テスト用：保存を遅らせる（偽カメラのときだけ使う） */
-const testDelay = () => new Promise((r) => setTimeout(r, Number((window as unknown as { __saveDelay?: number }).__saveDelay) || 0));
+const testDelay = () => (!isFake() ? Promise.resolve() : new Promise((r) => setTimeout(r, Number((window as unknown as { __saveDelay?: number }).__saveDelay) || 0)));
 
 /**
  * ページを足す。原本を書き切ってから台帳に載せる（同じ1回の台帳更新で確定）。
  * afterId を渡すとその後ろ、無ければ末尾。replaceId を渡すと、その後ろに入れて古い方をごみ箱へ（撮り直し）
  */
-export function addPage(bookId: string, np: NewPage, afterId?: string | null, replaceId?: string | null): Promise<PageRec> {
+export class LedgerOnlyError extends Error {
+  constructor(msg: string) { super(msg); this.name = 'LedgerOnlyError'; }
+}
+
+export async function addPage(bookId: string, np: NewPage, afterId?: string | null, replaceId?: string | null): Promise<PageRec> {
   const id = uid();
+  let origSaved = false;
+  try {
+    return await addPageInner(bookId, id, np, afterId, replaceId, () => { origSaved = true; });
+  } catch (e) {
+    // 原本は書けたのに台帳の更新だけ失敗した：次に本を開いた時に末尾へ回収される
+    if (origSaved) throw new LedgerOnlyError((e as Error).message || String(e));
+    throw e;
+  }
+}
+
+function addPageInner(bookId: string, id: string, np: NewPage, afterId: string | null | undefined, replaceId: string | null | undefined, onOrigSaved: () => void): Promise<PageRec> {
   return mutate(bookId, async (b) => {
     await testDelay();
     try {
@@ -271,6 +358,7 @@ export function addPage(bookId: string, np: NewPage, afterId?: string | null, re
       await removeFile(origPath(bookId, id)).catch(() => undefined);
       throw e;
     }
+    onOrigSaved();
     if (np.thumb) await writeFile(thumbPath(bookId, id), np.thumb).catch(() => undefined); // サムネは無くても原本から作れる
     const rec: PageRec = {
       id,

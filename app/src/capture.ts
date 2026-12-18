@@ -262,6 +262,12 @@ export class CaptureController {
   private async doShoot() {
     const cam = this.cam;
     if (this.busy || !cam) return;
+    // 撮る直前にカメラが生きているか確かめる。止まっていたら黒コマを撮らないよう、この1枚は撮らない
+    // （エラーにはしない。再装着もしないので、復帰後はめくり待ちから再開する）
+    if (document.visibilityState !== 'visible' || cam.track.readyState !== 'live') {
+      this.shutter.restartStill();
+      return;
+    }
     this.busy = true;
     const ref = this.frameSmall;
     const book = this.o.book;
@@ -285,7 +291,10 @@ export class CaptureController {
         this.halted = true;
         this.shutter.rearm();
         this.status.saveFailed = true;
-        this.status.error = '保存できませんでした。自動撮影を止めました。この1枚は残っていません。（' + ((e as Error).message || String(e)) + '）';
+        const detail = '（' + ((e as Error).message || String(e)) + '）';
+        this.status.error = e instanceof store.LedgerOnlyError
+          ? '保存の記録だけ失敗しました。自動撮影を止めました。この1枚は次に開いたとき末尾に回収されます。撮り直さないでください。' + detail
+          : '保存できませんでした。自動撮影を止めました。この1枚は残っていません。' + detail;
         this.emit(true);
         return;
       }

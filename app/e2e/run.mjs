@@ -39,8 +39,9 @@ try {
   browser = await chromium.launch({ executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, args: ['--headless=new'] });
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
   const page = await ctx.newPage();
-  page.on('console', (m) => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
-  page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
+  const expected = (t) => /fake-worker-crash|Failed to load resource/.test(t) && /fake-worker-crash/.test(t); // 偽の worker 落としで出る想定内のログ
+  page.on('console', (m) => { if (m.type() === 'error' && !expected(m.text())) errors.push('console: ' + m.text()); });
+  page.on('pageerror', (e) => { if (!expected(e.message)) errors.push('pageerror: ' + e.message); });
   const T = (id) => page.getByTestId(id);
   const shot = async (n) => { if (SHOT) await page.screenshot({ path: join(shots, n + '.png') }); };
   const count = async () => parseInt((await T('count').innerText()).trim(), 10);
@@ -347,6 +348,97 @@ try {
   assert.equal(await count(), 1, '保存が終わる前に数が増えた');
   await waitCount(3, 9000);
   ok('保存中にめくり終えても、保存後に次のページが撮れる（計3枚）');
+
+  // ---- 保存の失敗（偽の失敗を注入）：固まらず、理由が出て、自動撮影が止まり、その後も本の一覧が動く ----
+  await page.goto(URL_);
+  await T('new-book').waitFor();
+  await T('new-book').click();
+  await T('title').fill('保存失敗の本');
+  await T('start').click();
+  await waitCount(1);
+  await sleep(800);
+  await page.evaluate(() => { window.__writeTimeoutMs = 1500; });
+  const faults = WRITER ? ['hang', 'crash', 'ledger'] : ['fail', 'ledger'];
+  let want = 1;
+  for (const f of faults) {
+    await page.evaluate((f) => { window.__writeFault = f; }, f);
+    await page.evaluate(() => window.__fake.turn());
+    await T('cap-error').waitFor({ timeout: 8000 });
+    const msg = await T('cap-error').innerText();
+    if (f === 'ledger') assert.match(msg, /末尾に回収されます/, msg);
+    else assert.match(msg, /この1枚は残っていません/, msg);
+    assert.equal(await count(), want, '失敗したのに数が増えた');
+    await page.evaluate(() => { window.__writeFault = null; });
+    await page.evaluate(() => window.__fake.turn());
+    await sleep(2200);
+    assert.equal(await count(), want, '失敗後も自動撮影が続いている');
+    // 失敗のあとも本の一覧が出る（ロックを握ったままにならない）
+    await T('to-list').click();
+    await page.getByTestId('cell').first().waitFor({ timeout: 5000 });
+    await T('back').click();
+    await T('book-card').first().waitFor({ timeout: 5000 });
+    await T('book-card').first().click();
+    await T('more-shots').click();
+    await T('mode-manual').click();
+    await page.evaluate(() => window.__fake.turn());
+    await sleep(900);
+    await T('shutter').click();
+    want += 1;
+    await waitCount(want, 8000); // worker は作り直されて、また書ける
+    await T('mode-auto').click();
+    await sleep(500);
+    ok(`保存失敗（${f}）：理由が出て自動撮影が止まり、一覧も動き、そのあとまた撮れる`);
+  }
+  await page.evaluate(() => { window.__writeFault = null; });
+
+  // ---- 台帳が2つとも壊れても、原本から本を作り直して回収する ----
+  await T('to-list').click();
+  await page.getByTestId('cell').first().waitFor();
+  await sleep(500);
+  const bk = await bookJson();
+  const fsK = await opfs(bk.id);
+  const origIds_ = Object.keys(fsK.orig);
+  assert.ok(origIds_.length >= 3);
+  await page.evaluate(async (bid) => {
+    const root = await navigator.storage.getDirectory();
+    const d = await (await root.getDirectoryHandle('books')).getDirectoryHandle(bid);
+    for (const n of ['book.a.json', 'book.b.json']) {
+      const w = await (await d.getFileHandle(n, { create: true })).createWritable();
+      await w.write('{こわれた');
+      await w.close();
+    }
+  }, bk.id);
+  await page.goto(URL_);
+  await T('book-card').first().waitFor();
+  const card = await T('book-card').first().innerText();
+  assert.match(card, new RegExp(`${origIds_.length} ページ`), card);
+  const rb = await bookJson();
+  assert.equal(rb.id, bk.id);
+  assert.equal(rb.pages.length, origIds_.length);
+  assert.ok(rb.pages.every((p) => p.recovered === true));
+  const fsR = await opfs(bk.id);
+  for (const id of origIds_) assert.equal(fsR.orig[id].hash, fsK.orig[id].hash, '回収後に原本のバイト列が変わった ' + id);
+  ok(`台帳が両方こわれても、原本から本を作り直す（${origIds_.length} 枚。ハッシュ一致）`);
+
+  // ---- 書きかけの原本：印つきで出る（消さない） ----
+  await page.evaluate(async ([bid, id]) => {
+    const root = await navigator.storage.getDirectory();
+    const od = await (await (await root.getDirectoryHandle('books')).getDirectoryHandle(bid)).getDirectoryHandle('orig');
+    const f = await (await od.getFileHandle(id + '.jpg')).getFile();
+    const w = await (await od.getFileHandle('zpartial1.jpg', { create: true })).createWritable();
+    await w.write((await f.arrayBuffer()).slice(0, Math.floor(f.size / 2)));
+    await w.close();
+  }, [bk.id, origIds_[0]]);
+  await page.goto(URL_);
+  await T('book-card').first().waitFor();
+  await T('book-card').first().click();
+  await page.getByTestId('cell').first().waitFor();
+  assert.equal(await page.locator('[data-testid=cell][data-mark=broken]').count(), 1);
+  await T('filter-sus').click();
+  assert.equal(await page.locator('[data-testid=cell][data-mark=broken]').count(), 1);
+  assert.ok((await bookJson()).pages.some((p) => p.id === 'zpartial1' && p.mark?.kind === 'broken'));
+  assert.ok((await opfs(bk.id)).orig.zpartial1, '書きかけの原本を消してしまった');
+  ok('書きかけの原本は「こわれているかも」の印つきで回収され、疑い表示に出る（消さない）');
 
   assert.deepEqual(errors, [], 'コンソールエラー: ' + errors.join(' | '));
   ok('コンソールエラー 0 件');
