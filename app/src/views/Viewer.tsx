@@ -3,6 +3,7 @@ import type { Nav, Route } from '../App';
 import { activePages, getBook, movePage, readOrig, readThumb, restorePage, trashedPages, trashPage } from '../storage';
 import type { Book } from '../types';
 import { useBlobUrl } from '../hooks';
+import { prepareCapture } from '../gesture';
 import { Header } from './common';
 
 type R = Extract<Route, { v: 'viewer' }>;
@@ -40,8 +41,8 @@ export function Viewer({ nav, r }: { nav: Nav; r: R }) {
         <div class="actions">
           <button class="btn" disabled={i <= 0} onClick={() => run(() => movePage(book.id, page.id, -1))} data-testid="move-prev">前へ移動</button>
           <button class="btn" disabled={i >= list.length - 1} onClick={() => run(() => movePage(book.id, page.id, 1))} data-testid="move-next">後ろへ移動</button>
-          <button class="btn" onClick={() => nav.go({ v: 'capture', bookId: book.id, replaceId: page.id })} data-testid="retake">撮り直し</button>
-          <button class="btn" onClick={() => nav.go({ v: 'capture', bookId: book.id, afterId: page.id })} data-testid="add-after">この後ろに追加で撮る</button>
+          <button class="btn" onClick={() => { prepareCapture(book.settings.method === 'handheld'); nav.go({ v: 'capture', bookId: book.id, replaceId: page.id }); }} data-testid="retake">撮り直し</button>
+          <button class="btn" onClick={() => { prepareCapture(book.settings.method === 'handheld'); nav.go({ v: 'capture', bookId: book.id, afterId: page.id }); }} data-testid="add-after">ここに追加</button>
           <button class="btn danger wide" onClick={() => run(() => trashPage(book.id, page.id), back)} data-testid="delete">削除（ごみ箱へ）</button>
         </div>
       ) : (

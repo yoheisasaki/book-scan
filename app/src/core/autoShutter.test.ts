@@ -4,12 +4,12 @@ import { AutoShutter } from './autoShutter';
 const DT = 40; // 25fps
 
 /** 一定の差分値を ms 分だけ流し、撮れの合図が出た時刻の一覧を返す */
-function run(s: AutoShutter, t0: number, ms: number, diff: (i: number) => number, opts: { rot?: number; novelty?: number | null } = {}) {
+function run(s: AutoShutter, t0: number, ms: number, diff: (i: number) => number, opts: { rot?: number; novelty?: number | null; canShoot?: boolean; frame?: (i: number) => Uint8Array } = {}) {
   const shots: number[] = [];
   let t = t0;
   let last;
   for (let i = 0; t < t0 + ms; i++, t += DT) {
-    last = s.update({ t, diff: diff(i), rot: opts.rot ?? 0, novelty: opts.novelty === undefined ? 100 : opts.novelty });
+    last = s.update({ t, diff: diff(i), rot: opts.rot ?? 0, novelty: opts.novelty === undefined ? 100 : opts.novelty, frame: opts.frame?.(i) ?? null }, opts.canShoot ?? true);
     if (last.shoot) shots.push(t);
   }
   return { shots, t, last: last! };
@@ -130,5 +130,57 @@ describe('自動撮影の状態機械', () => {
     run(s, a.t, 400, moving, { novelty: 40 });
     const b = run(s, a.t + 400, 1500, still, { novelty: 40 });
     expect(b.shots.length).toBe(1);
+  });
+
+  it('保存中にめくり終えても、保存が終わって静止を測り直せば次のページを撮る', () => {
+    const s = new AutoShutter({ handheld: false });
+    const a = run(s, 0, 1500, still, { novelty: null });
+    expect(a.shots.length).toBe(1);
+    // 保存中（canShoot=false）にめくって、次のページで止まる
+    const b = run(s, a.t, 600, moving, { novelty: 40, canShoot: false });
+    const c = run(s, b.t, 3000, still, { novelty: 40, canShoot: false });
+    expect(b.shots.length + c.shots.length).toBe(0);
+    expect(c.last.armed).toBe(true);
+    // 保存が終わった → 静止を測り直す → 待ち時間のあとに撮る
+    s.restartStill();
+    const d = run(s, c.t, 1500, still, { novelty: 40 });
+    expect(d.shots.length).toBe(1);
+    expect(d.shots[0] - c.t).toBeGreaterThanOrEqual(500);
+  });
+
+  it('保存中に止まっていた時間は数えない（再開直後には撮らない）', () => {
+    const s = new AutoShutter({ handheld: false });
+    run(s, 0, 300, moving, { novelty: 40 });
+    const a = run(s, 300, 2000, still, { novelty: 40, canShoot: false });
+    expect(a.last.stillMs).toBeGreaterThan(1500);
+    s.restartStill();
+    const b = run(s, a.t, 200, still, { novelty: 40 });
+    expect(b.shots.length).toBe(0);
+    expect(b.last.stillMs).toBeLessThan(300);
+  });
+
+  it('起動直後から動きっぱなしでも、その動きをノイズ床とみなして撮らない', () => {
+    const s = new AutoShutter({ handheld: false });
+    const a = run(s, 0, 4000, () => 9, { novelty: null });
+    expect(a.shots.length).toBe(0);
+    expect(a.last.floor).toBeLessThan(2);
+    // 動きが収まれば、すぐ撮れる
+    const b = run(s, a.t, 1200, still, { novelty: null });
+    expect(b.shots.length).toBe(1);
+  });
+
+  it('コマ間の差が小さくても、絵がゆっくり流れ続けている間は撮らない', () => {
+    const flow = (i: number) => new Uint8Array(48 * 64).fill((i * 3) % 250);
+    const fixed = () => new Uint8Array(48 * 64).fill(100);
+    const a = run(new AutoShutter({ handheld: false }), 0, 6000, () => 6, { novelty: null, frame: flow });
+    expect(a.shots.length).toBe(0);
+    const b = run(new AutoShutter({ handheld: false }), 0, 6000, () => 6, { novelty: null, frame: fixed });
+    expect(b.shots.length).toBe(1);
+  });
+
+  it('しきい値には上限がある', () => {
+    const s = new AutoShutter({ handheld: false });
+    const r = run(s, 0, 8000, () => 7.5, { novelty: 0 });
+    expect(r.last.threshold).toBeLessThanOrEqual(8);
   });
 });

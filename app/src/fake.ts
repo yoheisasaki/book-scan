@@ -1,6 +1,10 @@
 // ?fake=1 のときカメラの代わりに使う偽カメラ。「ページ番号つきの文字だらけの紙」を canvas に描いて captureStream する。
-const W = 600;
-const H = 800;
+// ?fakeSize=3024x4032 のように寸法を変えられる（描く内容は 600x800 を拡大するだけ）。既定は 600x800
+const SIZE = new URLSearchParams(location.search).get('fakeSize')?.match(/^(\d+)x(\d+)$/);
+const W = SIZE ? Number(SIZE[1]) : 600;
+const H = SIZE ? Number(SIZE[2]) : 800;
+const BASE_W = 600;
+const BASE_H = 800;
 
 interface FakeApi {
   turn(): Promise<void>;
@@ -19,7 +23,10 @@ function rng(seed: number) {
 }
 
 function drawPaper(ctx: CanvasRenderingContext2D, page: number, ox: number, oy: number, blur: boolean) {
+  const W = BASE_W;
+  const H = BASE_H;
   ctx.save();
+  ctx.scale(ctx.canvas.width / W, ctx.canvas.height / H);
   ctx.fillStyle = '#3a3630';
   ctx.fillRect(0, 0, W, H);
   ctx.translate(ox, oy);
@@ -42,20 +49,24 @@ function drawPaper(ctx: CanvasRenderingContext2D, page: number, ox: number, oy: 
   ctx.restore();
 }
 
+// 紙の状態は撮影画面を出入りしても続く（「つづけて撮る」で入り直した時、同じ紙が写っているのを再現する）
+let page = 1;
+let ox = 0;
+let oy = 0;
+let blur = false;
+let busy = false;
+let timer: ReturnType<typeof setInterval> | null = null;
+
 export function createFakeStream(): MediaStream {
   const c = document.createElement('canvas');
   c.width = W;
   c.height = H;
   const ctx = c.getContext('2d')!;
-  let page = 1;
-  let ox = 0;
-  let oy = 0;
-  let blur = false;
-  let busy = false;
 
   const draw = () => drawPaper(ctx, page, ox, oy, blur);
   draw();
-  setInterval(draw, 33);
+  if (timer) clearInterval(timer);
+  timer = setInterval(draw, 33);
 
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

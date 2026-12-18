@@ -46,16 +46,33 @@ try {
   const count = async () => parseInt((await T('count').innerText()).trim(), 10);
   const waitCount = (n, timeout = 8000) => page.waitForFunction((n) => parseInt(document.querySelector('[data-testid=count]')?.textContent ?? '-1', 10) === n, n, { timeout });
   const sleep = (ms) => page.waitForTimeout(ms);
+  // 台帳は book.a.json / book.b.json の新しい方（gen が大きい方）
   const bookJson = () => page.evaluate(async () => {
     const root = await navigator.storage.getDirectory();
     const books = await root.getDirectoryHandle('books');
     let out = null;
     for await (const [, h] of books.entries()) {
-      const f = await (await h.getFileHandle('book.json')).getFile();
-      out = JSON.parse(await f.text());
+      let best = null;
+      for (const n of ['book.a.json', 'book.b.json']) {
+        try { const j = JSON.parse(await (await (await h.getFileHandle(n)).getFile()).text()); if (!best || j.gen > best.gen) best = j; } catch { /* 無い・壊れている */ }
+      }
+      if (best && (!out || best.updatedAt > out.updatedAt)) out = best;
     }
     return out;
   });
+  // 原本のバイト列の SHA-256 とサイズ、サムネの有無
+  const opfs = (bookId) => page.evaluate(async (bookId) => {
+    const root = await navigator.storage.getDirectory();
+    const d = await (await root.getDirectoryHandle('books')).getDirectoryHandle(bookId);
+    const names = async (sub) => { const o = []; try { const dd = await d.getDirectoryHandle(sub); for await (const [n] of dd.entries()) o.push(n.replace(/\.jpg$/, '')); } catch { /* 無い */ } return o; };
+    const orig = {};
+    for (const id of await names('orig')) {
+      const f = await (await (await d.getDirectoryHandle('orig')).getFileHandle(id + '.jpg')).getFile();
+      const h = new Uint8Array(await crypto.subtle.digest('SHA-256', await f.arrayBuffer()));
+      orig[id] = { hash: [...h].map((x) => x.toString(16).padStart(2, '0')).join(''), size: f.size };
+    }
+    return { orig, thumb: await names('thumb') };
+  }, bookId);
   const active = (b) => b.pages.filter((p) => !p.trashed);
 
   await page.goto(URL_);
@@ -84,11 +101,32 @@ try {
   assert.equal(active(b).length, 6);
   assert.equal(active(b).filter((p) => p.mark).length, 0, '重複・ぼけの印が付いている');
   ok('turn を5回 → 計6枚、印なし');
+  {
+    const shots = await page.evaluate(() => window.__fakeShots);
+    const fs = await opfs(b.id);
+    assert.equal(shots.length, 6);
+    for (const p of active(b)) {
+      assert.ok(fs.orig[p.id], '原本のファイルが無い ' + p.id);
+      assert.ok(shots.includes(fs.orig[p.id].hash), '保存された原本のバイト列が撮影時と違う ' + p.id);
+      assert.equal(fs.orig[p.id].size, p.bytes);
+    }
+    ok('保存した原本のバイト列のハッシュが、撮影時のものと一致する');
+  }
 
   await page.evaluate(() => window.__fake.shake(1500));
   await sleep(2500);
   assert.equal(await count(), 6);
   ok('手ぶれ（shake）では増えない');
+
+  // 「つづけて撮る」で入り直しても、同じページを二度撮らない
+  await T('to-list').click();
+  await page.getByTestId('cell').first().waitFor();
+  await T('more-shots').click();
+  await T('state').waitFor();
+  await sleep(3000);
+  assert.equal(await count(), 6);
+  assert.equal(active(await bookJson()).length, 6);
+  ok('入り直し（つづけて撮る）で、同じページを二度撮らない');
 
   await T('pause').click();
   await page.evaluate(() => window.__fake.turn());
@@ -193,31 +231,87 @@ try {
   await shot('viewer');
   await T('back').click();
 
-  // ごみ箱を空にする（確認 → 実行）
+  // ごみ箱を空にする（確認 → 確認のあとにごみ箱へ入った1枚は残す → 実行）
   await T('tab-trash').click();
-  const nTrash = await page.getByTestId('cell').count();
-  await T('empty-trash').click();
-  await T('confirm-ok').click();
-  await sleep(500);
-  assert.equal(await page.getByTestId('cell').count(), 0);
-  ok(`ごみ箱を空にする（${nTrash} 枚）`);
-
-  // 設定画面（デバッグ表示）
   b = await bookJson();
-  const finalIds = active(b).map((p) => p.id);
+  const trashedIds = b.pages.filter((p) => p.trashed).map((p) => p.id);
+  const nTrash = trashedIds.length;
+  assert.equal(await page.getByTestId('cell').count(), nTrash);
+  await T('empty-trash').click();
+  await T('confirm').waitFor();
+  const extra = active(b)[0].id;
+  await page.evaluate(([bid, id]) => window.__store.trashPage(bid, id), [b.id, extra]);
+  await T('confirm-ok').click();
+  await sleep(700);
+  assert.equal(await page.getByTestId('cell').count(), 1);
+  b = await bookJson();
+  const fs1 = await opfs(b.id);
+  for (const id of trashedIds) {
+    assert.ok(!fs1.orig[id] && !fs1.thumb.includes(id), '空にした ID のファイルが残っている ' + id);
+    assert.ok(!b.pages.some((p) => p.id === id));
+  }
+  assert.ok(b.pages.find((p) => p.id === extra)?.trashed === true, '確認のあとにごみ箱へ入った1枚が消えた');
+  assert.ok(fs1.orig[extra], '確認のあとにごみ箱へ入った1枚の原本が消えた');
+  assert.equal((b.pendingDelete ?? []).length, 0);
+  ok(`ごみ箱を空にする（${nTrash} 枚。確認のあとに入った1枚は残る）`);
 
-  // 再読み込み後も残る
+  // 空にする途中で止まった（消す予定だけ台帳にあり、ファイルは残っている）状態を作る
+  await page.evaluate(async ([bid, id]) => {
+    const root = await navigator.storage.getDirectory();
+    const d = await (await root.getDirectoryHandle('books')).getDirectoryHandle(bid);
+    let best = null; let bestName = '';
+    for (const n of ['book.a.json', 'book.b.json']) {
+      try { const j = JSON.parse(await (await (await d.getFileHandle(n)).getFile()).text()); if (!best || j.gen > best.gen) { best = j; bestName = n; } } catch { /* 無い */ }
+    }
+    best.pages = best.pages.filter((p) => p.id !== id);
+    best.pendingDelete = [id];
+    best.gen++;
+    const w = await (await d.getFileHandle(bestName === 'book.a.json' ? 'book.b.json' : 'book.a.json', { create: true })).createWritable();
+    await w.write(JSON.stringify(best));
+    await w.close();
+  }, [b.id, extra]);
+
+  b = await bookJson();
+  assert.equal(b.pendingDelete.length, 1);
+  const finalIds = active(b).map((p) => p.id);
+  const fsBefore = await opfs(b.id);
+  const shotsAll = await page.evaluate(() => window.__fakeShots);
+  for (const id of finalIds) assert.ok(shotsAll.includes(fsBefore.orig[id].hash));
+
+  // 孤立した原本（台帳に無い）を1つ作る：撮影の途中で止まった状況
+  await page.evaluate(async ([bid, id]) => {
+    const root = await navigator.storage.getDirectory();
+    const d = await (await root.getDirectoryHandle('books')).getDirectoryHandle(bid);
+    const od = await d.getDirectoryHandle('orig');
+    const f = await (await od.getFileHandle(id + '.jpg')).getFile();
+    const w = await (await od.getFileHandle('zorphan1.jpg', { create: true })).createWritable();
+    await w.write(await f.arrayBuffer());
+    await w.close();
+  }, [b.id, finalIds[0]]);
+
+  // 再読み込み後も残る。消す予定の続き・孤立した原本の回収は、起動時に行われる
   await page.goto(URL_);
   await T('book-card').first().waitFor();
-  await sleep(500);
+  await sleep(700);
   await shot('home');
-  assert.match(await T('book-card').first().innerText(), new RegExp(`${finalIds.length} ページ`));
+  assert.match(await T('book-card').first().innerText(), new RegExp(`${finalIds.length + 1} ページ`));
   await T('book-card').first().click();
   await page.getByTestId('cell').first().waitFor();
-  assert.equal(await page.getByTestId('cell').count(), finalIds.length);
+  assert.equal(await page.getByTestId('cell').count(), finalIds.length + 1);
+  await T('recovered-note').waitFor();
   b = await bookJson();
-  assert.deepEqual(active(b).map((p) => p.id), finalIds);
-  ok('再読み込み後も本とページが残る');
+  assert.deepEqual(active(b).map((p) => p.id).slice(0, -1), finalIds);
+  const orphan = active(b)[active(b).length - 1];
+  assert.equal(orphan.id, 'zorphan1');
+  assert.equal(orphan.recovered, true);
+  assert.equal(orphan.mark?.kind, 'unknown');
+  assert.equal((b.pendingDelete ?? []).length, 0);
+  const fsAfter = await opfs(b.id);
+  assert.ok(!fsAfter.orig[extra] && !fsAfter.thumb.includes(extra), '消す予定だった原本が続きから消えていない');
+  for (const id of finalIds) assert.equal(fsAfter.orig[id].hash, fsBefore.orig[id].hash, '再読み込みで原本のバイト列が変わった ' + id);
+  ok('再読み込み後も本とページが残る。原本のハッシュが一致、孤立した原本は末尾に回収、消す予定は続きから消える');
+  await T('recovered-ok').click();
+  await T('recovered-note').waitFor({ state: 'detached' });
 
   // デバッグ表示
   await T('back').click();
@@ -233,6 +327,26 @@ try {
   console.log('  debug: ' + (await T('debug').innerText()).replace(/\n/g, ' / '));
   console.log('  persist 表示: ' + persist);
   ok('デバッグ表示');
+
+  // 保存中にめくり終えても、次のページが撮れる（保存を遅らせて確かめる）
+  await T('mode-auto').click();
+  await T('to-list').click();
+  await T('back').click();
+  await T('new-book').click();
+  await T('title').fill('保存中めくり');
+  await T('start').click();
+  await waitCount(1);
+  await sleep(800);
+  await page.evaluate(() => { window.__saveDelay = 2200; });
+  await page.evaluate(() => window.__fake.turn()); // 7割がた めくり終えて 0.5 秒止まると撮る → 保存が 2.2 秒かかる
+  await page.waitForFunction(() => document.querySelector('[data-testid=state]')?.getAttribute('data-state') === 'busy', null, { timeout: 5000 });
+  await sleep(300); // 遅延は保存の頭で読まれる。読まれたあとで 0 に戻す
+  await page.evaluate(() => { window.__saveDelay = 0; });
+  await page.evaluate(() => window.__fake.turn()); // 保存中にもう1ページめくる
+  await sleep(1000);
+  assert.equal(await count(), 1, '保存が終わる前に数が増えた');
+  await waitCount(3, 9000);
+  ok('保存中にめくり終えても、保存後に次のページが撮れる（計3枚）');
 
   assert.deepEqual(errors, [], 'コンソールエラー: ' + errors.join(' | '));
   ok('コンソールエラー 0 件');

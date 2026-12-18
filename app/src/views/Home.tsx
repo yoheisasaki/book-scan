@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import type { Nav } from '../App';
 import { activePages, listBooks, readThumb, unsupportedReason } from '../storage';
 import type { Book } from '../types';
-import { useBlobUrl } from '../hooks';
+import { PERSIST_NOTE, useBlobUrl, usePersistRisk } from '../hooks';
 import { fmtDate, Header } from './common';
 
 function Cover({ book }: { book: Book }) {
@@ -14,6 +14,7 @@ function Cover({ book }: { book: Book }) {
 export function Home({ nav }: { nav: Nav }) {
   const [books, setBooks] = useState<Book[] | null>(null);
   const reason = unsupportedReason();
+  const risk = usePersistRisk();
   useEffect(() => {
     if (reason) return;
     listBooks().then(setBooks).catch(() => setBooks([]));
@@ -25,6 +26,7 @@ export function Home({ nav }: { nav: Nav }) {
         <div class="notice" data-testid="unsupported"><b>この端末では使えません</b><p>{reason}</p></div>
       ) : (
         <>
+          {risk && <p class="persist-note" data-testid="persist-note">{PERSIST_NOTE}</p>}
           <button class="btn primary big" onClick={() => nav.go({ v: 'setup' })} data-testid="new-book">新しい本を撮る</button>
           <section class="books" data-testid="books">
             {books === null && <p class="muted">読み込み中…</p>}

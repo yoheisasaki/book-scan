@@ -2,8 +2,7 @@ import { useState } from 'preact/hooks';
 import type { Nav } from '../App';
 import { getSettings, updateSettings } from '../settings';
 import { createBook } from '../storage';
-import { unlockSound } from '../sound';
-import { startMotion } from '../motion';
+import { prepareCapture } from '../gesture';
 import type { BookSettings } from '../types';
 import { Header } from './common';
 
@@ -36,8 +35,7 @@ export function Setup({ nav }: { nav: Nav }) {
   async function start() {
     if (busy) return;
     setBusy(true);
-    unlockSound();
-    if (s.method === 'handheld') await startMotion();
+    prepareCapture(s.method === 'handheld');
     updateSettings({ last: s });
     const book = await createBook(title.trim() || defaultTitle(), s);
     nav.go({ v: 'capture', bookId: book.id });

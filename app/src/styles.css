@@ -101,10 +101,13 @@ h1, h3, p { margin: 0; }
 
 /* 撮影画面 */
 .cap { position: fixed; inset: 0; background: #000; color: var(--dark-ink); overflow: hidden; }
-.cam-host { position: absolute; inset: 0; }
-.cam-video { width: 100%; height: 100%; object-fit: cover; display: block; }
-.guide-line { position: absolute; top: 18%; bottom: 30%; left: 50%; width: 0; border-left: 2px dashed rgba(255,255,255,.4); pointer-events: none; }
-.guide-frame { position: absolute; top: 14%; bottom: 28%; left: 8%; right: 8%; border: 2px dashed rgba(255,255,255,.4); border-radius: 6px; pointer-events: none; }
+.cam-host { position: absolute; inset: 0; display: grid; place-items: center; background: #000; }
+/* 映像の縦横比（--ar）のまま、画面に収まる最大の大きさ。余白は黒。ガイドはこの箱の中に置く */
+.cam-stage { --ar: .75; position: relative; height: min(100%, calc(100vw / var(--ar))); aspect-ratio: var(--ar); max-width: 100%; }
+.cam-video-host { position: absolute; inset: 0; }
+.cam-video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.guide-line { position: absolute; top: 4%; bottom: 4%; left: 50%; width: 0; border-left: 2px dashed rgba(255,255,255,.45); pointer-events: none; }
+.guide-frame { position: absolute; top: 4%; bottom: 4%; left: 4%; right: 4%; border: 2px dashed rgba(255,255,255,.45); border-radius: 6px; pointer-events: none; }
 .cap-top { position: absolute; top: 0; left: 0; right: 0; padding: calc(var(--safe-t) + 10px) 12px 24px; display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; background: linear-gradient(rgba(0,0,0,.65), transparent); }
 .count { font-size: 34px; font-weight: 800; min-width: 84px; font-variant-numeric: tabular-nums; }
 .count small { font-size: 16px; font-weight: 600; }
@@ -113,11 +116,15 @@ h1, h3, p { margin: 0; }
 .state.s-hold { border-color: #f0c36b; color: #f6d890; }
 .state.s-steady { border-color: #f0c36b; color: #f6d890; }
 .state.s-shot { background: var(--accent); color: #fff; border-color: #fff; }
+.state.s-busy { border-color: #777; color: #ddd; font-size: 18px; }
 .state.s-paused, .state.s-manual { border-color: #777; color: #ddd; font-size: 18px; }
 .icon-btn { min-width: 64px; height: 48px; border-radius: 24px; border: 1.5px solid rgba(255,255,255,.35); background: rgba(20,22,26,.7); color: var(--dark-ink); font-size: 15px; font-weight: 600; }
 .cap-error, .cap-warn { position: absolute; left: 12px; right: 12px; top: 96px; padding: 12px 14px; border-radius: var(--r); font-weight: 700; z-index: 5; }
 .cap-error { background: var(--danger); }
+.cap-error.big { font-size: 22px; line-height: 1.4; padding: 18px 16px; border: 3px solid #fff; }
 .cap-warn { background: var(--warn); top: 150px; }
+.cap-note { font-size: 13px; line-height: 1.4; color: #f0c36b; text-align: center; padding: 0 4px; }
+.persist-note { font-size: 14px; line-height: 1.5; color: #7a4d10; background: #fbeee0; border: 1px solid #e7c9a3; border-radius: 10px; padding: 8px 12px; }
 .debug { position: absolute; left: 8px; top: 110px; margin: 0; padding: 6px 8px; font: 12px/1.35 ui-monospace, Menlo, monospace; background: rgba(0,0,0,.65); color: #9ff0a8; border-radius: 6px; pointer-events: none; }
 .flash { position: absolute; inset: 0; background: #fff; pointer-events: none; animation: flash .35s ease-out forwards; z-index: 4; }
 @keyframes flash { from { opacity: .85; } to { opacity: 0; } }

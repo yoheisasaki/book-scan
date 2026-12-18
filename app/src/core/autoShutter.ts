@@ -1,4 +1,6 @@
 // 自動撮影の状態機械。DOM に依存しない純粋なロジック。
+import { meanAbsDiff } from './quality';
+
 export type Sensitivity = 'dull' | 'normal' | 'sharp';
 export type Phase = 'flip' | 'hold' | 'steady'; // めくってください／止めてください／そのまま
 
@@ -15,6 +17,7 @@ export interface ShutterInput {
   diff: number; // 前コマとの平均絶対差
   rot: number; // 回転の大きさ deg/s（無ければ 0）
   novelty: number | null; // 直前に撮った1枚との差。まだ撮っていなければ null
+  frame?: Uint8Array | null; // 縮小グレー画像。「静止し始めた時のコマ」との差を見るのに使う（無ければ見ない）
 }
 
 export interface ShutterOutput {
@@ -39,7 +42,8 @@ const K: Record<Sensitivity, number> = { dull: 2.6, normal: 2.0, sharp: 1.5 };
 const MIN_THR: Record<Sensitivity, number> = { dull: 1.5, normal: 1.2, sharp: 1.0 };
 const ROT_THR: Record<Sensitivity, number> = { dull: 8, normal: 5, sharp: 3.5 };
 const WINDOW = 150;
-const MAX_THR = 10;
+const MAX_THR = 8; // しきい値の上限。これ以上の差分は「動き」とみなし、ノイズ床の推定にも入れない
+const ANCHOR_MAX = 3; // 静止し始めた時のコマとの差がこれを超えたら、ゆっくり動き続けていると見て数え直す
 
 export function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
@@ -53,6 +57,7 @@ export class AutoShutter {
   private diffs: number[] = [];
   private armed = true;
   private stillSince: number | null = null;
+  private anchor: Uint8Array | null = null;
   private bigCount = 0;
   private lastShotT = -Infinity;
 
@@ -76,18 +81,28 @@ export class AutoShutter {
     this.armed = true;
   }
 
+  /** 保存が終わった・一時停止から戻った時など、静止時間を測り直す */
+  restartStill() {
+    this.stillSince = null;
+    this.anchor = null;
+  }
+
   reset() {
     this.diffs = [];
     this.armed = true;
     this.stillSince = null;
+    this.anchor = null;
     this.bigCount = 0;
     this.lastShotT = -Infinity;
   }
 
-  update(inp: ShutterInput): ShutterOutput {
+  /** canShoot が false の間（保存中・一時停止中・手動）も、めくりの検出と静止の測定は続ける */
+  update(inp: ShutterInput, canShoot = true): ShutterOutput {
     const p = this.params;
-    this.diffs.push(inp.diff);
-    if (this.diffs.length > WINDOW) this.diffs.shift();
+    if (inp.diff < MAX_THR) {
+      this.diffs.push(inp.diff);
+      if (this.diffs.length > WINDOW) this.diffs.shift();
+    }
     const floor = this.diffs.length >= 10 ? percentile(this.diffs, 0.2) : 1.5;
     const threshold = Math.min(MAX_THR, Math.max(MIN_THR[p.sensitivity], floor * K[p.sensitivity] + 0.6));
     const bigThreshold = Math.max(threshold * 2.5, 5);
@@ -95,9 +110,16 @@ export class AutoShutter {
     const rotOk = !p.handheld || inp.rot < ROT_THR[p.sensitivity];
     const still = inp.diff < threshold && rotOk;
     if (still) {
-      if (this.stillSince === null) this.stillSince = inp.t;
+      if (this.stillSince === null) {
+        this.stillSince = inp.t;
+        this.anchor = inp.frame ?? null;
+      } else if (inp.frame && this.anchor && meanAbsDiff(inp.frame, this.anchor) > ANCHOR_MAX) {
+        this.stillSince = inp.t;
+        this.anchor = inp.frame;
+      }
     } else {
       this.stillSince = null;
+      this.anchor = null;
     }
     const stillMs = this.stillSince === null ? 0 : inp.t - this.stillSince;
 
@@ -107,7 +129,7 @@ export class AutoShutter {
 
     const different = inp.novelty === null || inp.novelty >= p.noveltyThreshold;
     let shoot = false;
-    if (this.armed && stillMs >= p.waitMs && different && inp.t - this.lastShotT >= p.minGapMs) {
+    if (canShoot && this.armed && stillMs >= p.waitMs && different && inp.t - this.lastShotT >= p.minGapMs) {
       shoot = true;
       this.notifyShot(inp.t);
     }

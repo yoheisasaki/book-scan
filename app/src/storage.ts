@@ -2,6 +2,8 @@
 //   books/<本ID>/orig/<ページID>.jpg, thumb/<ページID>.jpg, book.json
 import type { Book, BookSettings, PageRec } from './types';
 import type { QualityMark } from './core/quality';
+import { nextSlot, pickNewest, slotFile, type Slot } from './core/ledger';
+import { makeThumb } from './imgutil';
 
 export function unsupportedReason(): string | null {
   if (!('storage' in navigator) || typeof navigator.storage.getDirectory !== 'function') {
@@ -51,6 +53,9 @@ async function writeFile(path: string[], data: Blob): Promise<void> {
     const w = await fh.createWritable();
     await w.write(data);
     await w.close();
+    // 書いたあとにサイズを確かめる（部分書き込みを成功扱いにしない）
+    const size = (await fh.getFile()).size;
+    if (size !== data.size) throw new Error(`保存したサイズが合いません（${size} / ${data.size}）`);
     return;
   }
   await new Promise<void>((ok, ng) => {
@@ -92,51 +97,108 @@ export async function estimate(): Promise<{ usage: number; quota: number } | nul
 }
 
 // ---- 本 ----
-const bookPath = (id: string) => ['books', id, 'book.json'];
-const tmpPath = (id: string) => ['books', id, 'book.json.tmp'];
-const locks = new Map<string, Promise<unknown>>();
+// 台帳は books/<id>/book.a.json と book.b.json を交互に書く（世代番号つき）。
+const ledgerText = async (id: string, slot: Slot) => {
+  try {
+    return await (await readFile(['books', id, slotFile(slot)])).text();
+  } catch {
+    return null;
+  }
+};
+
+const queues = new Map<string, Promise<unknown>>();
+/** 本ごとの排他。Web Locks があれば別タブとも、無ければこのタブの中だけ直列にする */
 function withLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
-  const prev = locks.get(id) ?? Promise.resolve();
-  const next = prev.then(fn, fn);
-  locks.set(id, next.catch(() => undefined));
+  const prev = queues.get(id) ?? Promise.resolve();
+  const run = (): Promise<T> => (typeof navigator !== 'undefined' && navigator.locks ? (navigator.locks.request('bookscan-' + id, fn) as Promise<T>) : fn());
+  const next = prev.then(run, run);
+  queues.set(id, next.catch(() => undefined));
   return next;
 }
 
-async function readBook(id: string): Promise<Book> {
-  for (const p of [bookPath(id), tmpPath(id)]) {
-    try {
-      return JSON.parse(await (await readFile(p)).text()) as Book;
-    } catch {
-      /* 次の候補へ */
-    }
-  }
-  throw new Error('本のデータを読めません: ' + id);
+async function load(id: string): Promise<{ book: Book; slot: Slot }> {
+  const r = pickNewest(await ledgerText(id, 'a'), await ledgerText(id, 'b'));
+  if (!r) throw new Error('本のデータを読めません: ' + id);
+  return r;
 }
 
-/** 一時ファイルに書いてから置き換える。途中で止まっても book.json か book.json.tmp のどちらかは無事 */
-async function persistBook(book: Book) {
+/** 反対側のファイルに、世代を1つ進めて書く。途中で止まっても、いま読めている方は無傷 */
+async function persistBook(book: Book, cur: Slot | null) {
+  book.gen = (book.gen || 0) + 1;
   book.updatedAt = Date.now();
-  const blob = new Blob([JSON.stringify(book)], { type: 'application/json' });
-  await writeFile(tmpPath(book.id), blob);
-  const dir = await dirAt(['books', book.id], true);
-  try {
-    const tmp = await dir.getFileHandle('book.json.tmp');
-    // @ts-expect-error move は一部の型定義に無い
-    await tmp.move(dir, 'book.json');
-  } catch {
-    await writeFile(bookPath(book.id), blob);
-    await removeFile(tmpPath(book.id));
-  }
+  await writeFile(['books', book.id, slotFile(nextSlot(cur))], new Blob([JSON.stringify(book)], { type: 'application/json' }));
 }
 
-/** 読んで → 変えて → 保存、を本ごとに順番に行う */
+/** 読んで → 変えて → 保存、を本ごとに排他で行う */
 function mutate<T>(id: string, fn: (b: Book) => T | Promise<T>): Promise<T> {
   return withLock(id, async () => {
-    const b = await readBook(id);
-    const r = await fn(b);
-    await persistBook(b);
+    const { book, slot } = await load(id);
+    const r = await fn(book);
+    await persistBook(book, slot);
     return r;
   });
+}
+
+const origPath = (id: string, pid: string) => ['books', id, 'orig', pid + '.jpg'];
+const thumbPath = (id: string, pid: string) => ['books', id, 'thumb', pid + '.jpg'];
+
+async function origIds(id: string): Promise<string[]> {
+  let d: FileSystemDirectoryHandle;
+  try {
+    d = await dirAt(['books', id, 'orig'], false);
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for await (const [name, h] of (d as unknown as { entries(): AsyncIterable<[string, FileSystemHandle]> }).entries()) {
+    if (h.kind === 'file' && name.endsWith('.jpg')) out.push(name.slice(0, -4));
+  }
+  return out;
+}
+
+/** ロックの中で：消す予定の原本を消し、台帳に無い原本を末尾に回収する */
+async function settleLocked(id: string): Promise<Book> {
+  const { book: b, slot } = await load(id);
+  let changed = false;
+  const pd = b.pendingDelete ?? [];
+  if (pd.length) {
+    for (const pid of pd) {
+      if (b.pages.some((p) => p.id === pid)) continue;
+      await removeFile(origPath(id, pid));
+      await removeFile(thumbPath(id, pid));
+    }
+    b.pendingDelete = [];
+    changed = true;
+  }
+  const known = new Set(b.pages.map((p) => p.id));
+  const orphans: { pid: string; file: File }[] = [];
+  for (const pid of await origIds(id)) {
+    if (known.has(pid)) continue;
+    try {
+      const file = await readFile(origPath(id, pid));
+      if (file.size > 0) orphans.push({ pid, file });
+    } catch { /* 読めないものは触らない */ }
+  }
+  orphans.sort((x, y) => x.file.lastModified - y.file.lastModified);
+  for (const { pid, file } of orphans) {
+    let width = 0;
+    let height = 0;
+    try {
+      const bmp = await createImageBitmap(file);
+      width = bmp.width;
+      height = bmp.height;
+      bmp.close();
+    } catch { /* 寸法が分からなくても原本は残す */ }
+    b.pages.push({
+      id: pid, takenAt: file.lastModified || Date.now(), width, height, bytes: file.size,
+      layout: b.settings.layout, binding: b.settings.binding,
+      mark: { kind: 'unknown', reason: '撮影が途中で止まったため、あとから回収した原本です' },
+      sharp: null, trashed: false, recovered: true,
+    });
+    changed = true;
+  }
+  if (changed) await persistBook(b, slot);
+  return b;
 }
 
 export async function listBooks(): Promise<Book[]> {
@@ -146,11 +208,14 @@ export async function listBooks(): Promise<Book[]> {
   } catch {
     return [];
   }
-  const out: Book[] = [];
+  const names: string[] = [];
   for await (const [name, h] of (d as unknown as { entries(): AsyncIterable<[string, FileSystemHandle]> }).entries()) {
-    if (h.kind !== 'directory') continue;
+    if (h.kind === 'directory') names.push(name);
+  }
+  const out: Book[] = [];
+  for (const name of names) {
     try {
-      out.push(await readBook(name));
+      out.push(await openBook(name));
     } catch {
       /* 壊れたものは飛ばす */
     }
@@ -158,11 +223,17 @@ export async function listBooks(): Promise<Book[]> {
   return out.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-export const getBook = (id: string) => withLock(id, () => readBook(id));
+/** 本を開く。消す予定の続き・台帳に無い原本の回収もここで行う */
+export const openBook = (id: string) => withLock(id, () => settleLocked(id));
+export const getBook = (id: string) => withLock(id, async () => (await load(id)).book);
+
+/** 回収した旨の表示を消す */
+export const clearRecoveredFlags = (bookId: string) =>
+  mutate(bookId, (b) => { for (const p of b.pages) delete p.recovered; });
 
 export async function createBook(title: string, settings: BookSettings): Promise<Book> {
-  const book: Book = { id: uid(), title, createdAt: Date.now(), updatedAt: Date.now(), settings, pages: [] };
-  await withLock(book.id, () => persistBook(book));
+  const book: Book = { id: uid(), title, createdAt: Date.now(), updatedAt: Date.now(), settings, gen: 0, pages: [] };
+  await withLock(book.id, () => persistBook(book, null));
   return book;
 }
 
@@ -172,7 +243,7 @@ export const trashedPages = (b: Book) => b.pages.filter((p) => p.trashed);
 // ---- ページ ----
 export interface NewPage {
   orig: Blob;
-  thumb: Blob;
+  thumb: Blob | null;
   width: number;
   height: number;
   layout: PageRec['layout'];
@@ -181,37 +252,61 @@ export interface NewPage {
   sharp: number | null;
 }
 
-/** ページを足す。afterId を渡すとその後ろ、無ければ末尾（ごみ箱は数えない） */
-export async function addPage(bookId: string, np: NewPage, afterId?: string | null): Promise<PageRec> {
+export const UNKNOWN_MARK: QualityMark = { kind: 'unknown', reason: 'ぼけ・重複を判定できていません' };
+
+/** テスト用：保存を遅らせる（偽カメラのときだけ使う） */
+const testDelay = () => new Promise((r) => setTimeout(r, Number((window as unknown as { __saveDelay?: number }).__saveDelay) || 0));
+
+/**
+ * ページを足す。原本を書き切ってから台帳に載せる（同じ1回の台帳更新で確定）。
+ * afterId を渡すとその後ろ、無ければ末尾。replaceId を渡すと、その後ろに入れて古い方をごみ箱へ（撮り直し）
+ */
+export function addPage(bookId: string, np: NewPage, afterId?: string | null, replaceId?: string | null): Promise<PageRec> {
   const id = uid();
-  await writeFile(['books', bookId, 'orig', id + '.jpg'], np.orig);
-  await writeFile(['books', bookId, 'thumb', id + '.jpg'], np.thumb);
-  const rec: PageRec = {
-    id,
-    takenAt: Date.now(),
-    width: np.width,
-    height: np.height,
-    bytes: np.orig.size,
-    layout: np.layout,
-    binding: np.binding,
-    mark: np.mark,
-    sharp: np.sharp,
-    trashed: false,
-  };
-  await mutate(bookId, (b) => {
-    const i = afterId ? b.pages.findIndex((p) => p.id === afterId) : -1;
+  return mutate(bookId, async (b) => {
+    await testDelay();
+    try {
+      await writeFile(origPath(bookId, id), np.orig);
+    } catch (e) {
+      await removeFile(origPath(bookId, id)).catch(() => undefined);
+      throw e;
+    }
+    if (np.thumb) await writeFile(thumbPath(bookId, id), np.thumb).catch(() => undefined); // サムネは無くても原本から作れる
+    const rec: PageRec = {
+      id,
+      takenAt: Date.now(),
+      width: np.width,
+      height: np.height,
+      bytes: np.orig.size,
+      layout: np.layout,
+      binding: np.binding,
+      mark: np.mark,
+      sharp: np.sharp,
+      trashed: false,
+    };
+    const anchor = replaceId ?? afterId;
+    const i = anchor ? b.pages.findIndex((p) => p.id === anchor) : -1;
     if (i >= 0) b.pages.splice(i + 1, 0, rec);
     else b.pages.push(rec);
+    if (replaceId) {
+      const o = b.pages.find((p) => p.id === replaceId);
+      if (o) { o.trashed = true; o.trashedAt = Date.now(); }
+    }
+    return rec;
   });
-  return rec;
 }
 
-/** 撮り直し：新しい1枚を古い1枚の位置に入れ、古い方はごみ箱へ */
-export async function replacePage(bookId: string, oldId: string, np: NewPage): Promise<PageRec> {
-  const rec = await addPage(bookId, np, oldId);
-  await trashPage(bookId, oldId);
-  return rec;
+/** 解析のあとで、サムネと印を足す（失敗しても原本は残る） */
+export async function finishPage(bookId: string, pageId: string, r: { thumb: Blob | null; mark: QualityMark | null; sharp: number | null }) {
+  if (r.thumb) await writeFile(thumbPath(bookId, pageId), r.thumb).catch(() => undefined);
+  await mutate(bookId, (b) => {
+    const p = b.pages.find((x) => x.id === pageId);
+    if (p) { p.mark = r.mark; p.sharp = r.sharp; }
+  });
 }
+
+/** 撮り直し：新しい1枚を古い1枚の位置に入れ、古い方はごみ箱へ（1回の台帳更新） */
+export const replacePage = (bookId: string, oldId: string, np: NewPage) => addPage(bookId, np, null, oldId);
 
 /** 前（-1）／後ろ（+1）へ。ごみ箱のページは飛ばして、いちばん近い通常のページと入れ替える */
 export function movePage(bookId: string, pageId: string, dir: -1 | 1): Promise<boolean> {
@@ -244,18 +339,30 @@ export const setPageMark = (bookId: string, pageId: string, mark: QualityMark | 
     if (p) p.mark = mark;
   });
 
-/** ごみ箱を空にする（ここで初めて原本を消す） */
-export function emptyTrash(bookId: string): Promise<number> {
-  return mutate(bookId, async (b) => {
-    const gone = b.pages.filter((p) => p.trashed);
-    b.pages = b.pages.filter((p) => !p.trashed);
-    for (const p of gone) {
-      await removeFile(['books', bookId, 'orig', p.id + '.jpg']);
-      await removeFile(['books', bookId, 'thumb', p.id + '.jpg']);
-    }
-    return gone.length;
+/**
+ * ごみ箱を空にする。ids は「確認した時点のごみ箱の中身」。確認のあとにごみ箱へ入ったものは消さない。
+ * 消す予定を先に台帳へ書き、そのあとでファイルを消す（途中で止まっても次に本を開いた時に続きから）。
+ */
+export async function emptyTrash(bookId: string, ids: string[]): Promise<number> {
+  const gone = await mutate(bookId, (b) => {
+    const want = new Set(ids);
+    const g = b.pages.filter((p) => p.trashed && want.has(p.id)).map((p) => p.id);
+    if (!g.length) return g;
+    b.pages = b.pages.filter((p) => !g.includes(p.id));
+    b.pendingDelete = [...(b.pendingDelete ?? []), ...g];
+    return g;
   });
+  if (gone.length) await openBook(bookId);
+  return gone.length;
 }
 
-export const readThumb = (bookId: string, pageId: string) => readFile(['books', bookId, 'thumb', pageId + '.jpg']);
-export const readOrig = (bookId: string, pageId: string) => readFile(['books', bookId, 'orig', pageId + '.jpg']);
+export async function readThumb(bookId: string, pageId: string): Promise<Blob> {
+  try {
+    return await readFile(thumbPath(bookId, pageId));
+  } catch {
+    const t = await makeThumb(await readFile(origPath(bookId, pageId)));
+    void writeFile(thumbPath(bookId, pageId), t).catch(() => undefined);
+    return t;
+  }
+}
+export const readOrig = (bookId: string, pageId: string) => readFile(origPath(bookId, pageId));

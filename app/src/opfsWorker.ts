@@ -12,8 +12,16 @@ self.onmessage = async (e: MessageEvent<Msg>) => {
     try {
       const buf = new Uint8Array(await data.arrayBuffer());
       h.truncate(0);
-      h.write(buf, { at: 0 });
+      // write は一部しか書かないことがある。全部書き切るまで続け、進まなければ失敗にする
+      let off = 0;
+      while (off < buf.length) {
+        const n = h.write(buf.subarray(off), { at: off });
+        if (!(n > 0)) throw new Error(`書き込みが進みません（${off} / ${buf.length}）`);
+        off += n;
+      }
       h.flush();
+      const size = h.getSize();
+      if (size !== buf.length) throw new Error(`保存したサイズが合いません（${size} / ${buf.length}）`);
     } finally {
       h.close();
     }

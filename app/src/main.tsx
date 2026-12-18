@@ -1,7 +1,10 @@
 import { render } from 'preact';
 import { App } from './App';
+import * as store from './storage';
 import { persistOnce } from './storage';
 import './styles.css';
 
 void persistOnce();
+// e2e 用：偽カメラのときだけ、保存まわりの関数を外から呼べるようにする
+if (new URLSearchParams(location.search).get('fake') === '1') (window as unknown as { __store: typeof store }).__store = store;
 render(<App />, document.getElementById('app')!);

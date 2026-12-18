@@ -4,7 +4,9 @@ import { openCamera, takePhoto, type CameraHandle } from './camera';
 import { analyzeBlob, frameGray, makeThumb } from './imgutil';
 import { rotationMagnitude } from './motion';
 import * as store from './storage';
+import { unlockSound } from './sound';
 import type { Book, BookSettings } from './types';
+import type { QualityMark } from './core/quality';
 
 export type ViewPhase = Phase | 'shot' | 'busy';
 
@@ -15,6 +17,7 @@ export interface CaptureStatus {
   lastThumbUrl: string | null;
   lowSpace: boolean;
   error: string | null;
+  saveFailed: boolean; // 保存に失敗して自動撮影を止めている
   debug: { diff: number; threshold: number; floor: number; rot: number; novelty: number | null; stillMs: number; armed: boolean; w: number; h: number; via: string };
 }
 
@@ -47,6 +50,11 @@ export class CaptureController {
   private stopped = false;
   private lastVideoTime = -1;
   private wake: WakeLockSentinel | null = null;
+  private host: HTMLElement | null = null;
+  private loop = 0; // 映像コマの監視ループの世代。カメラを取り直した時、古いループを止める
+  private resuming = false;
+  private primed = false; // 直前の1枚の比較用画像を用意できるまで、自動では撮らない
+  private halted = false; // 保存に失敗した。手動で撮れるまで自動撮影を止める
   private shotUntil = 0;
   private lastEmit = 0;
   private lastPhase: ViewPhase | null = null;
@@ -60,7 +68,7 @@ export class CaptureController {
     const active = store.activePages(o.book);
     this.history = active.map((p) => p.sharp).filter((v): v is number => typeof v === 'number');
     this.status = {
-      phase: 'hold', count: active.length, lastId: null, lastThumbUrl: null, lowSpace: false, error: null,
+      phase: 'hold', count: active.length, lastId: null, lastThumbUrl: null, lowSpace: false, error: null, saveFailed: false,
       debug: { diff: 0, threshold: 0, floor: 0, rot: 0, novelty: null, stillMs: 0, armed: true, w: 0, h: 0, via: '-' },
     };
   }
@@ -70,6 +78,7 @@ export class CaptureController {
   }
 
   private emit(force = false) {
+    if (this.stopped) return;
     const now = performance.now();
     if (!force && now - this.lastEmit < 100 && this.status.phase === this.lastPhase) return;
     this.lastEmit = now;
@@ -78,37 +87,114 @@ export class CaptureController {
   }
 
   async start(host: HTMLElement) {
+    this.host = host;
     try {
-      this.cam = await openCamera();
+      if (!(await this.attach())) return;
     } catch (e) {
-      const n = (e as DOMException).name;
-      this.status.error = n === 'NotAllowedError' ? 'カメラの使用が許可されていません。設定アプリでカメラを許可してください。' : 'カメラを開けません（' + ((e as Error).message || n) + '）';
-      this.emit(true);
+      this.cameraError(e);
       return;
     }
-    const v = this.cam.video;
-    v.className = 'cam-video';
-    host.appendChild(v);
     void this.requestWake();
     document.addEventListener('visibilitychange', this.onVis);
     void this.checkSpace();
     void this.primePrev();
     this.emit(true);
-    this.schedule();
   }
 
-  private onVis = () => { if (document.visibilityState === 'visible') void this.requestWake(); };
+  private cameraError(e: unknown) {
+    const n = (e as DOMException).name;
+    this.status.error = n === 'NotAllowedError' ? 'カメラの使用が許可されていません。設定アプリでカメラを許可してください。' : 'カメラを開けません（' + ((e as Error).message || n) + '）';
+    this.emit(true);
+  }
+
+  /** カメラを開いて映像を出し、監視ループを（取り直して）始める */
+  private async attach(): Promise<boolean> {
+    const cam = await openCamera();
+    if (this.stopped) { cam.stop(); return false; }
+    this.cam = cam;
+    cam.video.className = 'cam-video';
+    this.host!.appendChild(cam.video);
+    this.prevGray = null;
+    this.frameSmall = null;
+    this.lastVideoTime = -1;
+    this.loop++;
+    this.schedule();
+    return true;
+  }
+
+  /** 画面が隠れた：カメラを止める（iOS は隠れている間に止めるため、戻った時に取り直す） */
+  private suspend() {
+    this.loop++;
+    this.shutter.restartStill();
+    void this.wake?.release().catch(() => undefined);
+    this.wake = null;
+    if (!this.cam) return;
+    this.cam.stop();
+    this.cam.video.remove();
+    this.cam = null;
+    this.frameSmall = null;
+    this.prevGray = null;
+  }
+
+  private async resume() {
+    if (this.stopped || this.cam || this.resuming) return;
+    this.resuming = true;
+    try {
+      if (await this.attach()) {
+        this.status.error = null;
+        void this.requestWake();
+        unlockSound();
+        this.emit(true);
+      }
+    } catch (e) {
+      this.cameraError(e);
+    } finally {
+      this.resuming = false;
+    }
+  }
+
+  private onVis = () => {
+    if (document.visibilityState === 'hidden') this.suspend();
+    else void this.resume();
+  };
   private async requestWake() {
     try { this.wake = (await navigator.wakeLock?.request('screen')) ?? null; } catch { /* 無くても撮れる */ }
   }
 
+  /** 入り直した時：直前の1枚を比較用に戻す（同じページをもう一度撮らない） */
   private async primePrev() {
-    const active = store.activePages(this.o.book);
-    const base = this.afterId ? active.find((p) => p.id === this.afterId) : active[active.length - 1];
-    if (!base) return;
     try {
-      this.prevPhotoSmall = (await analyzeBlob(await store.readThumb(this.o.book.id, base.id))).small;
-    } catch { /* 比べる相手が無いだけ */ }
+      const active = store.activePages(this.o.book);
+      const base = this.afterId ? active.find((p) => p.id === this.afterId) : active[active.length - 1];
+      if (!base) return;
+      const thumb = await store.readThumb(this.o.book.id, base.id);
+      this.prevPhotoSmall = (await analyzeBlob(thumb)).small;
+      if (!this.o.replaceId && !this.refSmall) this.refSmall = await this.frameLikeSmall(thumb);
+    } catch { /* 比べる相手が無いだけ */ } finally {
+      this.primed = true;
+    }
+  }
+
+  /** 写真（サムネ）を、映像コマと同じ手順で縮小する。映像コマとの差を正しく測るため、解析用の縮め方に合わせる */
+  private async frameLikeSmall(blob: Blob): Promise<Uint8Array> {
+    const bmp = await createImageBitmap(blob);
+    const c = document.createElement('canvas');
+    c.width = ANALYSIS_W;
+    c.height = Math.round((ANALYSIS_W * bmp.height) / bmp.width);
+    const x = c.getContext('2d', { willReadFrequently: true })!;
+    x.drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close();
+    return frameGray(x, c.width, c.height).small;
+  }
+
+  setPaused(p: boolean) {
+    if (!p && this.paused) this.shutter.restartStill(); // 一時停止中に進んだ静止時間は数えない
+    this.paused = p;
+  }
+
+  setAuto(a: boolean) {
+    if (a && !this.auto) this.shutter.restartStill();
+    this.auto = a;
   }
 
   private async checkSpace() {
@@ -118,6 +204,7 @@ export class CaptureController {
 
   stop() {
     this.stopped = true;
+    this.loop++;
     document.removeEventListener('visibilitychange', this.onVis);
     void this.wake?.release().catch(() => undefined);
     this.cam?.stop();
@@ -128,10 +215,12 @@ export class CaptureController {
   private schedule() {
     if (this.stopped || !this.cam) return;
     const v = this.cam.video as HTMLVideoElement;
+    const gen = this.loop;
     if (typeof v.requestVideoFrameCallback === 'function') {
-      v.requestVideoFrameCallback(() => { this.onFrame(); this.schedule(); });
+      v.requestVideoFrameCallback(() => { if (gen !== this.loop) return; this.onFrame(); this.schedule(); });
     } else {
       requestAnimationFrame(() => {
+        if (gen !== this.loop) return;
         if (v.currentTime !== this.lastVideoTime) { this.lastVideoTime = v.currentTime; this.onFrame(); }
         this.schedule();
       });
@@ -139,7 +228,8 @@ export class CaptureController {
   }
 
   private onFrame() {
-    const v = this.cam!.video;
+    if (!this.cam) return;
+    const v = this.cam.video;
     if (!v.videoWidth) return;
     const w = ANALYSIS_W;
     const h = Math.round((w * v.videoHeight) / v.videoWidth);
@@ -149,18 +239,15 @@ export class CaptureController {
     const diff = this.prevGray ? meanAbsDiff(gray, this.prevGray) : 0;
     this.prevGray = gray;
     this.frameSmall = small;
-    if (this.busy) return;
 
+    // 保存中も、めくり（大きな動き）と静止の測定は続ける。撮るのは保存が終わってから
     const t = performance.now();
     const novelty = this.refSmall ? meanAbsDiff(small, this.refSmall) : null;
     const rot = this.o.handheld ? rotationMagnitude() : 0;
-    const out = this.shutter.update({ t, diff, rot, novelty });
-    const active = this.auto && !this.paused;
-    if (out.shoot) {
-      if (active) void this.doShoot();
-      else this.shutter.rearm();
-    }
-    this.status.phase = t < this.shotUntil ? 'shot' : out.phase;
+    const canShoot = this.auto && !this.paused && !this.busy && !this.halted && this.primed;
+    const out = this.shutter.update({ t, diff, rot, novelty, frame: small }, canShoot);
+    if (out.shoot) void this.doShoot();
+    this.status.phase = t < this.shotUntil ? 'shot' : this.busy ? 'busy' : out.phase;
     this.status.debug = { diff, threshold: out.threshold, floor: out.floor, rot, novelty, stillMs: out.stillMs, armed: out.armed, w: v.videoWidth, h: v.videoHeight, via: this.status.debug.via };
     this.emit();
   }
@@ -173,47 +260,73 @@ export class CaptureController {
   }
 
   private async doShoot() {
-    if (this.busy || !this.cam) return;
+    const cam = this.cam;
+    if (this.busy || !cam) return;
     this.busy = true;
     const ref = this.frameSmall;
+    const book = this.o.book;
     this.shutter.notifyShot(performance.now());
     try {
-      const photo = await takePhoto(this.cam);
-      this.o.onShutter();
-      const { sharp, small } = await analyzeBlob(photo.blob);
-      const mark = assessQuality({
-        sharp,
-        history: this.history,
-        dupDiff: this.prevPhotoSmall ? meanAbsDiff(small, this.prevPhotoSmall) : null,
-      });
-      const thumb = await makeThumb(photo.blob);
-      const book = this.o.book;
-      const np = { orig: photo.blob, thumb, width: photo.width, height: photo.height, layout: book.settings.layout, binding: book.settings.binding, mark, sharp };
-      let rec;
-      if (this.o.replaceId) rec = await store.replacePage(book.id, this.o.replaceId, np);
-      else {
-        rec = await store.addPage(book.id, np, this.afterId);
-        this.status.count++;
+      let photo;
+      try {
+        photo = await takePhoto(cam);
+      } catch (e) {
+        this.shutter.rearm();
+        if (document.visibilityState === 'visible') this.status.error = '撮影に失敗しました（' + ((e as Error).message || String(e)) + '）';
+        this.emit(true);
+        return;
       }
+      // 1) 原本を保存し、台帳に載せる。ここまで済んでから「撮りました」を出す
+      let rec;
+      const base = { orig: photo.blob, thumb: null, width: photo.width, height: photo.height, layout: book.settings.layout, binding: book.settings.binding, mark: store.UNKNOWN_MARK as QualityMark | null, sharp: null };
+      try {
+        rec = await store.addPage(book.id, base, this.afterId, this.o.replaceId);
+      } catch (e) {
+        this.halted = true;
+        this.shutter.rearm();
+        this.status.saveFailed = true;
+        this.status.error = '保存できませんでした。自動撮影を止めました。この1枚は残っていません。（' + ((e as Error).message || String(e)) + '）';
+        this.emit(true);
+        return;
+      }
+      this.halted = false;
+      this.status.saveFailed = false;
+      this.status.error = null;
+      if (!this.o.replaceId) this.status.count++;
       if (this.afterId) this.afterId = rec.id;
-      this.history.push(sharp);
-      this.prevPhotoSmall = small;
       this.refSmall = ref;
-      if (this.status.lastThumbUrl) URL.revokeObjectURL(this.status.lastThumbUrl);
       this.status.lastId = rec.id;
-      this.status.lastThumbUrl = URL.createObjectURL(thumb);
       this.status.debug.via = photo.via;
       this.shotUntil = performance.now() + 1000;
       this.status.phase = 'shot';
-      void this.checkSpace();
+      if (!this.stopped) this.o.onShutter();
       this.emit(true);
-      if (this.o.replaceId) this.o.onReplaced?.();
-    } catch (e) {
-      this.shutter.rearm();
-      this.status.error = '撮影に失敗しました（' + ((e as Error).message || String(e)) + '）';
-      this.emit(true);
+
+      // 2) 品質の解析とサムネ。失敗しても原本は残す（印は「未判定」のまま）
+      let sharp: number | null = null;
+      let small: Uint8Array | null = null;
+      let mark: QualityMark | null = store.UNKNOWN_MARK;
+      try {
+        const a = await analyzeBlob(photo.blob);
+        sharp = a.sharp;
+        small = a.small;
+        mark = assessQuality({ sharp, history: this.history, dupDiff: this.prevPhotoSmall ? meanAbsDiff(small, this.prevPhotoSmall) : null });
+      } catch { /* 未判定のまま */ }
+      let thumb: Blob | null = null;
+      try { thumb = await makeThumb(photo.blob); } catch { /* 一覧で原本から作り直す */ }
+      try { await store.finishPage(book.id, rec.id, { thumb, mark, sharp }); } catch { /* 原本は台帳に載っている */ }
+      if (sharp !== null) this.history.push(sharp);
+      if (small) this.prevPhotoSmall = small;
+      if (!this.stopped) {
+        if (this.status.lastThumbUrl) URL.revokeObjectURL(this.status.lastThumbUrl);
+        this.status.lastThumbUrl = thumb ? URL.createObjectURL(thumb) : null;
+        void this.checkSpace();
+        this.emit(true);
+        if (this.o.replaceId) this.o.onReplaced?.();
+      }
     } finally {
       this.busy = false;
+      this.shutter.restartStill(); // 保存中に進んだ静止時間は捨てて、測り直す
     }
   }
 

@@ -61,5 +61,13 @@ export async function takePhoto(cam: CameraHandle): Promise<Photo> {
   c.height = v.videoHeight;
   c.getContext('2d')!.drawImage(v, 0, 0);
   const blob = await new Promise<Blob>((ok, ng) => c.toBlob((b) => (b ? ok(b) : ng(new Error('JPEG にできません'))), 'image/jpeg', 0.92));
+  if (isFake()) await recordFakeShot(blob);
   return { blob, width: c.width, height: c.height, via: 'canvas' };
+}
+
+/** e2e 用：偽カメラで撮った原本のハッシュを控えておく（保存後のバイト列と突き合わせる） */
+async function recordFakeShot(blob: Blob) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+  const w = window as unknown as { __fakeShots?: string[] };
+  (w.__fakeShots ??= []).push([...h].map((x) => x.toString(16).padStart(2, '0')).join(''));
 }

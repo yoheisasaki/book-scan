@@ -29,3 +29,5 @@ export const fmtDate = (t: number) => {
   const d = new Date(t);
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
+
+export const markLabel = (k: 'blur' | 'dup' | 'unknown') => (k === 'blur' ? 'ぼけ' : k === 'dup' ? '重複' : '未判定');

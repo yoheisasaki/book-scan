@@ -22,6 +22,7 @@ export interface PageRec {
   sharp: number | null;
   trashed: boolean;
   trashedAt?: number;
+  recovered?: boolean; // 台帳に無かった原本を、起動時・本を開く時に見つけて末尾に入れたもの
 }
 
 export interface Book {
@@ -30,5 +31,7 @@ export interface Book {
   createdAt: number;
   updatedAt: number;
   settings: BookSettings;
+  gen: number; // 台帳の世代番号。a/b 2つのファイルのうち新しい方が正
+  pendingDelete?: string[]; // 「ごみ箱を空にする」で消す予定のページID（中断したら次回続きから）
   pages: PageRec[]; // 並び順。ごみ箱のページも位置を保ったまま入る
 }

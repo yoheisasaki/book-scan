@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Nav, Route } from '../App';
 import { CaptureController, type CaptureStatus } from '../capture';
 import { getSettings, updateSettings, useSettings } from '../settings';
-import { getBook } from '../storage';
+import { openBook } from '../storage';
+import { PERSIST_NOTE, usePersistRisk } from '../hooks';
+import { stopMotion } from '../motion';
 import { beep } from '../sound';
 import { Settings } from './Settings';
 
@@ -33,7 +35,7 @@ export function Capture({ nav, r }: { nav: Nav; r: R }) {
   useEffect(() => {
     let dead = false;
     (async () => {
-      const book = await getBook(r.bookId);
+      const book = await openBook(r.bookId);
       if (dead) return;
       setLayout(book.settings.layout);
       const c = new CaptureController({
@@ -47,42 +49,50 @@ export function Capture({ nav, r }: { nav: Nav; r: R }) {
         onShutter: () => { setFlash((n) => n + 1); if (soundRef.current) beep(); },
         onReplaced: () => nav.go({ v: 'list', bookId: r.bookId }),
       });
-      c.auto = getSettings().autoMode;
+      c.setAuto(getSettings().autoMode);
       ctl.current = c;
       await c.start(host.current!);
       if (dead) c.stop();
     })();
-    return () => { dead = true; ctl.current?.stop(); ctl.current = null; };
+    return () => { dead = true; ctl.current?.stop(); ctl.current = null; stopMotion(); };
   }, []);
 
   useEffect(() => { ctl.current?.setParams({ sensitivity: settings.sensitivity, waitMs: settings.waitMs }); }, [settings.sensitivity, settings.waitMs]);
 
-  const togglePause = () => { const c = ctl.current; if (!c) return; c.paused = !c.paused; setPaused(c.paused); };
-  const setMode = (a: boolean) => { const c = ctl.current; if (!c) return; c.auto = a; setAuto(a); updateSettings({ autoMode: a }); };
+  const togglePause = () => { const c = ctl.current; if (!c) return; c.setPaused(!c.paused); setPaused(c.paused); };
+  const setMode = (a: boolean) => { const c = ctl.current; if (!c) return; c.setAuto(a); setAuto(a); updateSettings({ autoMode: a }); };
 
   const phase = st?.phase ?? 'hold';
   const label = paused ? '一時停止中' : !auto ? 'シャッターを押してください' : TEXT[phase] ?? '';
   const stateKey = paused ? 'paused' : !auto ? 'manual' : phase;
   const dbg = st?.debug;
+  const risk = usePersistRisk();
+  const ar = dbg && dbg.w > 0 ? dbg.w / dbg.h : 0.75; // 映像の縦横比（実際に撮れる範囲）
 
   return (
     <main class="cap">
-      <div class="cam-host" ref={host} />
-      {layout === 'spread' ? <div class="guide-line" /> : <div class="guide-frame" />}
+      <div class="cam-host">
+        {/* 撮れる範囲の全体を、黒い余白つきで見せる。枠・ガイド線は映像の実際の範囲に合わせる */}
+        <div class="cam-stage" style={{ '--ar': String(ar) } as never} data-testid="cam-stage">
+          <div class="cam-video-host" ref={host} />
+          {layout === 'spread' ? <div class="guide-line" /> : <div class="guide-frame" />}
+        </div>
+      </div>
       <div class="cap-top">
         <div class="count" data-testid="count">{st?.count ?? 0}<small> 枚</small></div>
         <div class={'state s-' + stateKey} data-testid="state" data-state={stateKey} role="status">{label}</div>
         <button class="icon-btn" onClick={() => setShowSettings(true)} aria-label="設定" data-testid="cap-settings">設定</button>
       </div>
-      {st?.error && <div class="cap-error" data-testid="cap-error">{st.error}</div>}
+      {st?.error && <div class={'cap-error' + (st.saveFailed ? ' big' : '')} data-testid="cap-error" role="alert">{st.error}</div>}
       {st?.lowSpace && <div class="cap-warn" data-testid="low-space">保存できる容量が少なくなっています。不要な本を整理してください。</div>}
       {settings.debug && dbg && (
         <pre class="debug" data-testid="debug">{`差分 ${dbg.diff.toFixed(2)}\nしきい値 ${dbg.threshold.toFixed(2)} 床 ${dbg.floor.toFixed(2)}\n回転 ${dbg.rot.toFixed(1)} 差(前の1枚) ${dbg.novelty === null ? '-' : dbg.novelty.toFixed(1)}\n静止 ${Math.round(dbg.stillMs)}ms 待機 ${dbg.armed ? '撮れる' : 'めくり待ち'}\n${stateKey} ${dbg.w}x${dbg.h} ${dbg.via}`}</pre>
       )}
       {flash > 0 && <div class="flash" key={flash} />}
       <div class="cap-bottom">
+        {risk && <div class="cap-note" data-testid="persist-note">{PERSIST_NOTE}</div>}
         <div class="cap-row">
-          <button class="thumb-btn" onClick={() => st?.lastThumbUrl && setUndoOpen(true)} aria-label="直前の1枚" data-testid="last-thumb" disabled={!st?.lastThumbUrl}>
+          <button class="thumb-btn" onClick={() => st?.lastId && setUndoOpen(true)} aria-label="直前の1枚" data-testid="last-thumb" disabled={!st?.lastId}>
             {st?.lastThumbUrl ? <img src={st.lastThumbUrl} alt="" /> : <span>-</span>}
           </button>
           <button class="shutter" onClick={() => void ctl.current?.manualShot()} aria-label="シャッター" data-testid="shutter"><span /></button>
