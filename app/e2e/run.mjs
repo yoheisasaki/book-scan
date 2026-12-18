@@ -14,7 +14,8 @@ const { chromium } = createRequire(import.meta.url)('playwright-core');
 
 const PORT = 4173;
 const WRITER = process.env.WRITER === 'worker' ? '&writer=worker' : '';
-const URL_ = `http://localhost:${PORT}/?fake=1${WRITER}`;
+// APP_URL を指定すると公開版を確かめる（例：APP_URL=https://…/scan/）
+const URL_ = `${process.env.APP_URL ?? `http://localhost:${PORT}/`}?fake=1${WRITER}`;
 const SHOT = process.env.NOSHOT ? false : true;
 
 const server = spawn(process.execPath, [join(appDir, 'node_modules/vite/bin/vite.js'), 'preview', '--port', String(PORT), '--strictPort'], { cwd: appDir, stdio: 'ignore' });
