@@ -9,7 +9,11 @@
     "preview": "vite preview --port 4173 --strictPort",
     "test": "vitest run",
     "e2e": "node e2e/run.mjs",
-    "icons": "node scripts/make-icons.mjs"
+    "icons": "node scripts/make-icons.mjs",
+    "prebuild": "node scripts/copy-cv.mjs",
+    "predev": "node scripts/copy-cv.mjs",
+    "pretest": "node scripts/copy-cv.mjs",
+    "pree2e": "node scripts/copy-cv.mjs"
   },
   "dependencies": {
     "preact": "^10.24.0"

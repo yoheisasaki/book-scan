@@ -1,3 +1,4 @@
 node_modules/
 _work/
 dist/
+app/public/vendor/

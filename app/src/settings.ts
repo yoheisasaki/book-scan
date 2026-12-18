@@ -18,7 +18,7 @@ const DEFAULTS: AppSettings = {
   sensitivity: 'normal',
   waitMs: 500,
   autoMode: true,
-  last: { method: 'handheld', layout: 'spread', binding: 'right' },
+  last: { method: 'handheld', layout: 'spread', binding: 'right', mode: 'gray' },
 };
 
 let cur: AppSettings = (() => {

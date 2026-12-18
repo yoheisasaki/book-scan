@@ -1,6 +1,6 @@
 // OPFS への保存。第2段階（輪郭検出・見開き分割）・第3段階（PDF）もこの API を使う。
 //   books/<本ID>/orig/<ページID>.jpg, thumb/<ページID>.jpg, book.json
-import type { Book, BookSettings, PageRec } from './types';
+import type { Book, BookSettings, ColorMode, PageProc, PageRec } from './types';
 import type { QualityMark } from './core/quality';
 import { nextSlot, pickNewest, slotFile, type Slot } from './core/ledger';
 import { makeThumb } from './imgutil';
@@ -162,7 +162,7 @@ async function rebuildLedger(id: string): Promise<{ book: Book; slot: Slot }> {
   const first = Math.min(...pages.map((p) => p.takenAt));
   const book: Book = {
     id, title: '回収した本', createdAt: first, updatedAt: Date.now(),
-    settings: { method: 'handheld', layout: 'single', binding: 'right' }, gen: 0, pages,
+    settings: { method: 'handheld', layout: 'single', binding: 'right', mode: 'gray' }, gen: 0, pages,
   };
   await persistBook(book, null);
   return { book, slot: 'a' };
@@ -230,6 +230,24 @@ function mutate<T>(id: string, fn: (b: Book) => T | Promise<T>): Promise<T> {
 
 const origPath = (id: string, pid: string) => ['books', id, 'orig', pid + '.jpg'];
 const thumbPath = (id: string, pid: string) => ['books', id, 'thumb', pid + '.jpg'];
+const procPath = (id: string, name: string) => ['books', id, 'proc', name];
+
+// ---- 補正結果（proc/）。原本は触らない。補正ファイルは原本から作り直せる ----
+export const writeProcFile = (bookId: string, name: string, data: Blob) => writeFile(procPath(bookId, name), data);
+export const readProcFile = (bookId: string, name: string): Promise<File> => readFile(procPath(bookId, name));
+export const procThumbName = (file: string) => file.replace(/\.[a-z]+$/, '.t.jpg');
+export async function removeProcFiles(bookId: string, names: string[]) {
+  for (const n of names) await removeFile(procPath(bookId, n)).catch(() => undefined);
+}
+async function procNamesOf(bookId: string, pid: string): Promise<string[]> {
+  let d: FileSystemDirectoryHandle;
+  try { d = await dirAt(['books', bookId, 'proc'], false); } catch { return []; }
+  const out: string[] = [];
+  for await (const [name, h] of (d as unknown as { entries(): AsyncIterable<[string, FileSystemHandle]> }).entries()) {
+    if (h.kind === 'file' && name.startsWith(pid + '-')) out.push(name);
+  }
+  return out;
+}
 
 async function origIds(id: string): Promise<string[]> {
   let d: FileSystemDirectoryHandle;
@@ -257,6 +275,7 @@ async function settleLocked(id: string): Promise<Book> {
       try {
         await removeFile(origPath(id, pid));
         await removeFile(thumbPath(id, pid));
+        await removeProcFiles(id, await procNamesOf(id, pid));
       } catch {
         keep.push(pid); // 消せなかった分は次回また試す
       }
@@ -419,6 +438,52 @@ export const restorePage = (bookId: string, pageId: string) =>
   mutate(bookId, (b) => {
     const p = b.pages.find((x) => x.id === pageId);
     if (p) { p.trashed = false; delete p.trashedAt; }
+  });
+
+/** ページ1枚を、本の排他の中で書き換える（補正の台帳更新用）。ページが無ければ undefined */
+export const updatePage = <T>(bookId: string, pageId: string, fn: (p: PageRec, b: Book) => T) =>
+  mutate(bookId, (b) => {
+    const p = b.pages.find((x) => x.id === pageId);
+    return p ? fn(p, b) : undefined;
+  });
+
+export const bookMode = (b: Book): ColorMode => b.settings.mode ?? 'gray';
+export const pageMode = (b: Book, p: PageRec): ColorMode => p.proc?.mode ?? bookMode(b);
+
+const newProc = (mode: ColorMode): PageProc => ({ v: 0, status: 'pending', quad: null, quadAuto: true, split: null, splitAuto: true, mode, outs: [], warn: [], req: 1 });
+
+/**
+ * 整え直しを頼む（調整画面から）。quad / split は undefined=そのまま、null=自動に戻す、値=手で決めた値。
+ * 古い結果は新しい結果ができるまで残る。
+ */
+export const requestReprocess = (bookId: string, pageId: string, patch: { quad?: [number, number][] | null; split?: number | null; mode?: ColorMode }) =>
+  updatePage(bookId, pageId, (p, b) => {
+    const pr = (p.proc ??= newProc(bookMode(b)));
+    if (patch.quad !== undefined) {
+      if (patch.quad === null) { pr.quadAuto = true; pr.quad = pr.quad0 ?? null; } else { pr.quadAuto = false; pr.quad = patch.quad; }
+    }
+    if (patch.split !== undefined) {
+      if (patch.split === null) { pr.splitAuto = true; pr.split = pr.split0 ?? null; } else { pr.splitAuto = false; pr.split = patch.split; }
+    }
+    if (patch.mode) pr.mode = patch.mode;
+    pr.status = 'pending';
+    delete pr.error;
+    pr.req = (pr.req ?? 0) + 1;
+  });
+
+/** この本の全ページの色をそろえる（本の既定の色も変える）。整え直しはあとで順に行う */
+export const applyModeToBook = (bookId: string, mode: ColorMode) =>
+  mutate(bookId, (b) => {
+    b.settings.mode = mode;
+    for (const p of b.pages) {
+      if (p.trashed) continue;
+      const pr = (p.proc ??= newProc(mode));
+      if (pr.mode === mode && pr.status === 'done') continue;
+      pr.mode = mode;
+      pr.status = 'pending';
+      delete pr.error;
+      pr.req = (pr.req ?? 0) + 1;
+    }
   });
 
 export const setPageMark = (bookId: string, pageId: string, mark: QualityMark | null) =>

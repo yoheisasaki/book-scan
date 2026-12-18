@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { pauseProc, resumeProc } from '../proc/scheduler';
 import type { Nav, Route } from '../App';
 import { CaptureController, type CaptureStatus } from '../capture';
 import { getSettings, updateSettings, useSettings } from '../settings';
@@ -55,6 +56,9 @@ export function Capture({ nav, r }: { nav: Nav; r: R }) {
     })();
     return () => { dead = true; ctl.current?.stop(); ctl.current = null; stopMotion(); };
   }, []);
+
+  // 撮影中は整える処理を止める（カメラの動きを邪魔しない）。出たら続きから
+  useEffect(() => { pauseProc(); return () => resumeProc(r.bookId); }, []);
 
   useEffect(() => { ctl.current?.setParams({ sensitivity: settings.sensitivity, waitMs: settings.waitMs }); }, [settings.sensitivity, settings.waitMs]);
 

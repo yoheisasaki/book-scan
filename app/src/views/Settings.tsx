@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { updateSettings, useSettings } from '../settings';
 import { estimate, persistOnce, writerMode } from '../storage';
 import type { Sensitivity } from '../core/autoShutter';
+import type { ColorMode } from '../types';
 
 function Seg<T extends string | number>(p: { value: T; options: [T, string][]; onChange(v: T): void; id: string }) {
   return (
@@ -31,6 +32,8 @@ export function Settings({ onClose }: { onClose(): void }) {
           <Seg<Sensitivity> id="sens" value={s.sensitivity} options={[['dull', 'にぶい'], ['normal', 'ふつう'], ['sharp', 'するどい']]} onChange={(v) => updateSettings({ sensitivity: v })} /></div>
         <div class="set-row"><span>止まってから撮るまでの待ち時間</span>
           <Seg id="wait" value={s.waitMs} options={[[300, '0.3秒'], [500, '0.5秒'], [1000, '1.0秒']]} onChange={(v) => updateSettings({ waitMs: v })} /></div>
+        <div class="set-row"><span>新しい本の仕上がりの色</span>
+          <Seg<ColorMode> id="newmode" value={s.last.mode ?? 'gray'} options={[['color', 'カラー'], ['gray', 'グレー'], ['bw', '白黒']]} onChange={(v) => updateSettings({ last: { ...s.last, mode: v } })} /></div>
         <div class="set-row"><span>デバッグ表示（調整用）</span>
           <Seg id="debug" value={s.debug ? 'on' : 'off'} options={[['on', 'ON'], ['off', 'OFF']]} onChange={(v) => updateSettings({ debug: v === 'on' })} /></div>
         <div class="info">

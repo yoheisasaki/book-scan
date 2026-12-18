@@ -5,6 +5,7 @@ import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import assert from 'node:assert/strict';
+import { phase2 } from './phase2.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const appDir = join(here, '..');
@@ -15,7 +16,8 @@ const { chromium } = createRequire(import.meta.url)('playwright-core');
 const PORT = 4173;
 const WRITER = process.env.WRITER === 'worker' ? '&writer=worker' : '';
 // APP_URL を指定すると公開版を確かめる（例：APP_URL=https://…/scan/）
-const URL_ = `${process.env.APP_URL ?? `http://localhost:${PORT}/`}?fake=1${WRITER}`;
+const BASE_ = `${process.env.APP_URL ?? `http://localhost:${PORT}/`}?fake=1${WRITER}`;
+const URL_ = BASE_ + '&noproc=1'; // 第1段階の確認では整える処理を止める（第2段階は phase2.mjs）
 const SHOT = process.env.NOSHOT ? false : true;
 
 const server = spawn(process.execPath, [join(appDir, 'node_modules/vite/bin/vite.js'), 'preview', '--port', String(PORT), '--strictPort'], { cwd: appDir, stdio: 'ignore' });
@@ -441,11 +443,15 @@ try {
   assert.ok((await opfs(bk.id)).orig.zpartial1, '書きかけの原本を消してしまった');
   ok('書きかけの原本は「こわれているかも」の印つきで回収され、疑い表示に出る（消さない）');
 
+  // ---- 第2段階（整える） ----
+  const timing = {};
+  await phase2({ browser, base: BASE_, errors, ok, shotsDir: shots, SHOT, timing });
+
   assert.deepEqual(errors, [], 'コンソールエラー: ' + errors.join(' | '));
   ok('コンソールエラー 0 件');
   console.log(`E2E 合格 ${passed} 項目`);
 } catch (e) {
-  console.error('E2E 失敗:', e.message);
+  console.error('E2E 失敗:', e.stack ?? e.message);
   if (errors.length) console.error('console errors:', errors);
   process.exitCode = 1;
 } finally {

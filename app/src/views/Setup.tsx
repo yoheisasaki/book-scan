@@ -10,7 +10,7 @@ function Choice<T extends string>(p: { label: string; value: T; options: [T, str
   return (
     <fieldset class="choice">
       <legend>{p.label}</legend>
-      <div class="choice-row">
+      <div class={'choice-row' + (p.options.length === 3 ? ' c3' : '')}>
         {p.options.map(([v, text, sub]) => (
           <button key={v} class={'opt' + (p.value === v ? ' on' : '')} aria-pressed={p.value === v} onClick={() => p.onChange(v)} data-testid={`${p.id}-${v}`}>
             <b>{text}</b><small>{sub}</small>
@@ -28,7 +28,7 @@ const defaultTitle = () => {
 
 export function Setup({ nav }: { nav: Nav }) {
   const [title, setTitle] = useState('');
-  const [s, setS] = useState<BookSettings>(getSettings().last);
+  const [s, setS] = useState<BookSettings>({ ...getSettings().last, mode: getSettings().last.mode ?? 'gray' });
   const [busy, setBusy] = useState(false);
   const set = <K extends keyof BookSettings>(k: K, v: BookSettings[K]) => setS((o) => ({ ...o, [k]: v }));
 
@@ -54,6 +54,8 @@ export function Setup({ nav }: { nav: Nav }) {
         options={[['spread', '見開き', '2ページぶん'], ['single', '片面', '1ページずつ']]} />
       <Choice id="binding" label="とじ方" value={s.binding} onChange={(v) => set('binding', v)}
         options={[['right', '右開き', '縦書きの本'], ['left', '左開き', '横書きの本']]} />
+      <Choice id="mode" label="仕上がりの色" value={s.mode} onChange={(v) => set('mode', v)}
+        options={[['color', 'カラー', 'そのままの色'], ['gray', 'グレー', 'おすすめ'], ['bw', '白黒', '文字くっきり']]} />
       <button class="btn primary big" onClick={start} disabled={busy} data-testid="start">撮影をはじめる</button>
     </main>
   );
