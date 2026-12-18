@@ -32,7 +32,7 @@ export function ExportSheet({ book, mode, selected, onClose, onChanged }: { book
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [pending, setPending] = useState<File[] | null>(null);
-  const set = (p: Partial<SendInfo>) => setInfo((x) => ({ ...x, ...p }));
+  const set = (p: Partial<SendInfo>) => { setErr(null); setInfo((x) => ({ ...x, ...p })); };
   const ids = scope === 'sel' ? selected : null;
   const targetIds = () => (ids ?? book.pages.filter((p) => !p.trashed).map((p) => p.id));
 
