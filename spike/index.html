@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="icon" href="data:,">
+<title>ブックスキャン 実機計測</title>
+<style>
+  body{font-family:-apple-system,"Hiragino Sans",sans-serif;margin:0;padding:12px;background:#f4f4f6;color:#222;font-size:15px}
+  h1{font-size:19px;margin:4px 0 2px}
+  p.lead{margin:0 0 12px;color:#555}
+  section{background:#fff;border-radius:12px;padding:12px;margin-bottom:14px;box-shadow:0 1px 3px #0002}
+  h2{font-size:16px;margin:0 0 8px}
+  button,label.btn{display:block;width:100%;box-sizing:border-box;font-size:18px;padding:16px 10px;margin:6px 0;border:0;border-radius:12px;background:#1a73e8;color:#fff;text-align:center}
+  button.sub{background:#6b7280;font-size:16px;padding:12px}
+  button.yes{background:#188038;display:inline-block;width:48%}
+  button.no{background:#b3261e;display:inline-block;width:48%}
+  button:disabled{opacity:.5}
+  table{width:100%;border-collapse:collapse;margin-top:8px;font-size:13px}
+  td{border-top:1px solid #e3e3e8;padding:5px 4px;vertical-align:top;word-break:break-all}
+  td:first-child{width:38%;color:#555}
+  .res.ok{border-left:4px solid #188038;padding-left:6px}
+  .res.ng{border-left:4px solid #b3261e;padding-left:6px;color:#b3261e;font-weight:bold}
+  .status{color:#666;font-size:13px;min-height:1em}
+  video{width:100%;background:#000;border-radius:8px;margin-top:6px;max-height:240px}
+  textarea{width:100%;height:160px;box-sizing:border-box;font-size:12px}
+  .big{font-size:30px;font-weight:bold;text-align:center}
+  #input-file{display:none}
+</style>
+</head>
+<body>
+<h1>ブックスキャン 実機計測</h1>
+<p class="lead">上のボタンから順番に押してください。いちばん下で結果をコピーして、そのまま送ってください。</p>
+
+<section id="t-env"><h2>1. 環境</h2>
+  <button id="btn-env">環境を調べる</button><div class="status"></div><div class="res"></div></section>
+
+<section id="t-cam"><h2>2. カメラ映像</h2>
+  <button id="btn-cam">カメラを開いて測る</button>
+  <button id="btn-camstop" class="sub">カメラを止める</button>
+  <video id="preview" playsinline muted autoplay></video>
+  <div class="status"></div><div class="res"></div></section>
+
+<section id="t-photo"><h2>3. 静止画（ImageCapture）</h2>
+  <button id="btn-photo">静止画を3回撮って測る</button><div class="status"></div><div class="res"></div></section>
+
+<section id="t-input"><h2>4. 比較用（標準カメラで撮影）</h2>
+  <label class="btn" for="input-file">標準カメラで1枚撮る</label>
+  <input id="input-file" type="file" accept="image/*" capture="environment">
+  <div class="status"></div><div class="res"></div></section>
+
+<section id="t-cv"><h2>5. OpenCV.js（画像処理）</h2>
+  <button id="btn-cv">OpenCV を測る（少し時間がかかります）</button><div class="status"></div><div class="res"></div></section>
+
+<section id="t-wake"><h2>6. 画面スリープ防止</h2>
+  <button id="btn-wake">スリープ防止を試す</button><div class="status"></div><div class="res"></div></section>
+
+<section id="t-perm"><h2>7. カメラ許可</h2>
+  <button id="btn-perm">許可の状態を調べる</button>
+  <div>今回、許可のダイアログは出ましたか？</div>
+  <button id="btn-dlg-yes" class="yes">はい</button><button id="btn-dlg-no" class="no">いいえ</button>
+  <div class="status"></div><div class="res"></div></section>
+
+<section id="t-storage"><h2>8. 端末内保存</h2>
+  <button id="btn-storage">3MB×200個を書いて測る</button>
+  <button id="btn-storage-stop" class="sub">途中で止める</button>
+  <div class="status"></div><div class="res"></div></section>
+
+<section id="t-motion"><h2>9. 傾きセンサー</h2>
+  <button id="btn-motion">3秒測る（端末を静止させて）</button><div class="status"></div><div class="res"></div></section>
+
+<section id="t-still"><h2>10. 静止検知の下調べ</h2>
+  <div>カメラ映像の変化量。本を動かす／止めるで数字が変わります。</div>
+  <div class="big" id="diff-now">-</div>
+  <button id="btn-still">5秒測る</button>
+  <button id="btn-still-live" class="sub">止めるまで表示（もう一度押すと止まる）</button>
+  <div class="status"></div><div class="res"></div></section>
+
+<section id="t-copy"><h2>結果を送る</h2>
+  <button id="btn-copy">結果をぜんぶコピー</button>
+  <div class="status" id="copy-status"></div>
+  <textarea id="copy-area" hidden></textarea></section>
+
+<script src="cvcore.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
