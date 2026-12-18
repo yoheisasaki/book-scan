@@ -10,7 +10,8 @@ const server = http.createServer((req, res) => {
 });
 (async () => {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const url = 'http://localhost:' + server.address().port + '/';
+  // SPIKE_URL があれば公開版など外のURLを確かめる（例: SPIKE_URL=https://.../spike/ node scripts/check_spike.js）
+  const url = process.env.SPIKE_URL || 'http://localhost:' + server.address().port + '/';
   const browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', args: ['--headless=new', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, permissions: ['camera'] });
   const page = await ctx.newPage();
