@@ -1,0 +1,45 @@
+import { useEffect, useState } from 'preact/hooks';
+import { updateSettings, useSettings } from '../settings';
+import { estimate, persistOnce, writerMode } from '../storage';
+import type { Sensitivity } from '../core/autoShutter';
+
+function Seg<T extends string | number>(p: { value: T; options: [T, string][]; onChange(v: T): void; id: string }) {
+  return (
+    <div class="seg">
+      {p.options.map(([v, t]) => (
+        <button key={String(v)} class={p.value === v ? 'on' : ''} aria-pressed={p.value === v} onClick={() => p.onChange(v)} data-testid={`${p.id}-${v}`}>{t}</button>
+      ))}
+    </div>
+  );
+}
+
+export function Settings({ onClose }: { onClose(): void }) {
+  const s = useSettings();
+  const [persist, setPersist] = useState('確認中…');
+  const [quota, setQuota] = useState('');
+  useEffect(() => {
+    persistOnce().then((r) => setPersist(r === 'granted' ? '許可された' : r === 'denied' ? '許可されなかった（容量が足りなくなると消される可能性があります）' : 'この端末では使えない'));
+    estimate().then((e) => e && setQuota(`${(e.usage / 1048576).toFixed(0)} MB 使用 / 上限の目安 ${(e.quota / 1073741824).toFixed(1)} GB`));
+  }, []);
+  return (
+    <div class="sheet-back" data-testid="settings">
+      <div class="sheet tall">
+        <h3>設定</h3>
+        <div class="set-row"><span>撮影の音</span>
+          <Seg id="sound" value={s.sound ? 'on' : 'off'} options={[['on', 'ON'], ['off', 'OFF']]} onChange={(v) => updateSettings({ sound: v === 'on' })} /></div>
+        <div class="set-row"><span>感度（止まったと見なす厳しさ）</span>
+          <Seg<Sensitivity> id="sens" value={s.sensitivity} options={[['dull', 'にぶい'], ['normal', 'ふつう'], ['sharp', 'するどい']]} onChange={(v) => updateSettings({ sensitivity: v })} /></div>
+        <div class="set-row"><span>止まってから撮るまでの待ち時間</span>
+          <Seg id="wait" value={s.waitMs} options={[[300, '0.3秒'], [500, '0.5秒'], [1000, '1.0秒']]} onChange={(v) => updateSettings({ waitMs: v })} /></div>
+        <div class="set-row"><span>デバッグ表示（調整用）</span>
+          <Seg id="debug" value={s.debug ? 'on' : 'off'} options={[['on', 'ON'], ['off', 'OFF']]} onChange={(v) => updateSettings({ debug: v === 'on' })} /></div>
+        <div class="info">
+          <div>データの保護（persist）：<span data-testid="persist">{persist}</span></div>
+          <div>容量：{quota || '不明'}</div>
+          <div>保存方式：{writerMode() === 'writable' ? 'createWritable' : 'ワーカー'}</div>
+        </div>
+        <button class="btn primary" onClick={onClose} data-testid="settings-close">とじる</button>
+      </div>
+    </div>
+  );
+}
