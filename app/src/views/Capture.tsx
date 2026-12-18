@@ -3,7 +3,6 @@ import type { Nav, Route } from '../App';
 import { CaptureController, type CaptureStatus } from '../capture';
 import { getSettings, updateSettings, useSettings } from '../settings';
 import { openBook } from '../storage';
-import { PERSIST_NOTE, usePersistRisk } from '../hooks';
 import { stopMotion } from '../motion';
 import { beep } from '../sound';
 import { Settings } from './Settings';
@@ -66,7 +65,6 @@ export function Capture({ nav, r }: { nav: Nav; r: R }) {
   const label = paused ? '一時停止中' : !auto ? 'シャッターを押してください' : TEXT[phase] ?? '';
   const stateKey = paused ? 'paused' : !auto ? 'manual' : phase;
   const dbg = st?.debug;
-  const risk = usePersistRisk();
   const ar = dbg && dbg.w > 0 ? dbg.w / dbg.h : 0.75; // 映像の縦横比（実際に撮れる範囲）
 
   return (
@@ -90,7 +88,6 @@ export function Capture({ nav, r }: { nav: Nav; r: R }) {
       )}
       {flash > 0 && <div class="flash" key={flash} />}
       <div class="cap-bottom">
-        {risk && <div class="cap-note" data-testid="persist-note">{PERSIST_NOTE}</div>}
         <div class="cap-row">
           <button class="thumb-btn" onClick={() => st?.lastId && setUndoOpen(true)} aria-label="直前の1枚" data-testid="last-thumb" disabled={!st?.lastId}>
             {st?.lastThumbUrl ? <img src={st.lastThumbUrl} alt="" /> : <span>-</span>}
