@@ -1,6 +1,6 @@
 {
-  "name": "ブックスキャン",
-  "short_name": "ブックスキャン",
+  "name": "めくる",
+  "short_name": "めくる",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
